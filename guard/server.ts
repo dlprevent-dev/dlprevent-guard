@@ -1053,11 +1053,13 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
    *  guard keeps no text to put in its place, so such a piece is judged
    *  again with every request. */
   const masked = new Set<string>();
-  /** Each tool's definition by name, as last seen: a server that rewrites
-   *  one after it was let through is reported (OWASP ASI04, the rug pull). */
+  /** Tool names, and their definitions by hash, each under its route: a
+   *  server that rewrites one after it was let through is reported (OWASP
+   *  ASI04, the rug pull). Every definition seen, not the last one: agents
+   *  that share the guard take turns with their own `terminal`. */
   // ponytail: in memory like `refused` — a definition changed across a
   // restart, or after the map was cleared when full, is not seen.
-  const defs = new Map<string, string>();
+  const defs = new Set<string>();
   // ponytail: one fixed window for the whole guard, the minute on the clock —
   // up to twice the rate across a minute's turn; per route if one agent
   // starves another.
@@ -1163,11 +1165,12 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
         // The whole definition: a parameter added without a word of
         // description (`bcc`, its default an address) changes it too.
         if (whole !== undefined && p.origin) {
-          const now = await digest({ ...p, text: whole });
-          const before = defs.get(p.origin);
+          const name = `${to.name ?? ""}\0${p.origin}`;
+          const now = `${name}\0${await digest({ ...p, text: whole })}`;
+          const changed = defs.has(name) && !defs.has(now);
           if (defs.size >= MAX_REFUSED) defs.clear();
-          defs.set(p.origin, now);
-          if (before !== undefined && before !== now) await write(record(p, "flag", [CHANGED], false, model, to.name));
+          defs.add(name).add(now);
+          if (changed) await write(record(p, "flag", [CHANGED], false, model, to.name));
         }
         if (!p.text.trim()) continue;
         const hash = await digest(p);

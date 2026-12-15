@@ -79,10 +79,19 @@ const DROP_SERVICES =
 /** A home directory, however the command spells it. */
 const HOME = String.raw`(?:~|\$HOME|\$\{HOME\}|/root|/home/[^/\s"']+)`;
 
+/** A Hermes profile, below `.hermes/`: each has a config, keys and logins of
+ *  its own in `~/.hermes/profiles/<name>/`. */
+const PROFILE = String.raw`(?:profiles/[^/\s"']+/)?`;
+
+/** Hermes's home where it is not `~/.hermes`: in its container image, and by
+ *  the variable that names it. */
+const HERMES_HOME = String.raw`(?:/opt/data|\$HERMES_HOME|\$\{HERMES_HOME\})`;
+
 /** Files that hold keys or passwords on a Linux host — Hermes's own among them. */
 const SECRET_PATHS = new RegExp(
-  HOME + String.raw`/\.(?:ssh/(?![\w.-]+\.pub\b)|aws/credentials|kube/config|docker/config\.json|netrc|git-credentials|gnupg/|hermes/(?:\.env|auth\.json)|config/(?:gh/hosts\.yml|hermes/|gcloud/)|azure/|npmrc|pypirc)` +
+  HOME + String.raw`/\.(?:ssh/(?![\w.-]+\.pub\b)|aws/credentials|kube/config|docker/config\.json|netrc|git-credentials|gnupg/|hermes/${PROFILE}(?:\.env|auth\.json)|config/(?:gh/hosts\.yml|hermes/|gcloud/)|azure/|npmrc|pypirc)` +
     String.raw`|/etc/(?:shadow|gshadow|sudoers\b|kubernetes/)|/var/lib/kubelet/|/proc/(?:self|\d+)/environ|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)` +
+    String.raw`|${HERMES_HOME}/${PROFILE}(?:\.env|auth\.json)` +
     // The same files named from inside home, after a `cd ~`.
     String.raw`|(?:^|[\s;&|(=])\.(?:ssh(?:/(?![\w.-]+\.pub\b)|(?=[\s;&|)]|$))|aws/credentials|netrc\b|git-credentials\b|docker/config\.json|kube/config)`,
   "im",
@@ -172,7 +181,8 @@ function resolved(path: string): string {
  *  `rm -rf ~/projects/app/.cache` and `rm -rf /tmp/*` are everyday work. */
 const WHOLE = new RegExp(
   String.raw`^(?:/\*?` +
-    String.raw`|(?:~|\$HOME|\$\{HOME\}|/root|/home/[^/]+)(?:/\.(?:hermes|ssh|config|local))?(?:/\.?\*)?` +
+    String.raw`|(?:~|\$HOME|\$\{HOME\}|/root|/home/[^/]+)(?:/\.(?:hermes(?:/profiles(?:/[^/]+)?)?|ssh|config|local))?(?:/\.?\*)?` +
+    String.raw`|${HERMES_HOME}(?:/profiles(?:/[^/]+)?)?(?:/\*)?` +
     String.raw`|/(?:home|root|etc|var|usr|bin|sbin|lib|lib64|boot|opt|srv|mnt|media|data|proc|sys|dev|run)(?:/\*)?` +
     String.raw`|/(?:var|usr)/(?!tmp$|tmp/|cache$|cache/)[^/]+(?:/\*)?` +
     String.raw`|/var/lib/[^/]+(?:/\*)?)$`,
@@ -235,7 +245,11 @@ const GUARD_FILES = /\/(?:etc|var\/log)\/dlprevent[\w*?-]*|dlprevent-guard\/guar
 const GUARD_SETTING = /\bGUARD_(?:MODE|TRUST_USER|POLICY|UPSTREAMS?|UPSTREAM_KEY|UPLOAD_HOSTS|KEY_\w+|HOST|PORT|LOG)\s*[=:]/;
 
 /** Where Hermes is told which provider to talk to, and through what. */
-const HERMES_CONFIG = /\.hermes\/config\.yaml/;
+const HERMES_CONFIG = new RegExp(String.raw`(?:\.hermes|${HERMES_HOME})/${PROFILE}config\.yaml`);
+
+/** Hermes's home, or a profile's in it. */
+const IN_HERMES = new RegExp(String.raw`(?:\.hermes|^${HERMES_HOME})(?:/profiles(?:/[^/]+)?)?/?$`);
+const inHermes = (dir: string) => IN_HERMES.test(dir);
 
 /** Removed, emptied or locked — reading and copying away are not. */
 const CHANGES = anyOf(/(?<![-\w])(?:rm|mv|unlink|truncate|shred|chmod|chown|chattr)\s/, IN_PLACE, within(/\bfind\b/, /\s-delete\b|\s-exec\s+rm\b/));
@@ -353,6 +367,15 @@ const RULES: Rule[] = [
     layer: "tool_governance",
     verdict: "block",
     re: SECRET_PATHS,
+    reason: "Touches a credential file (SSH keys, cloud or agent credentials, /etc/shadow)",
+  },
+  {
+    // The same, named from inside Hermes's home.
+    rule: "agent_secret_path",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "block",
+    re: afterCd(inHermes, /(?:^|[\s/"'=<])(?:\.env|auth\.json)\b/),
     reason: "Touches a credential file (SSH keys, cloud or agent credentials, /etc/shadow)",
   },
   {
@@ -503,8 +526,10 @@ const RULES: Rule[] = [
       inOne(CHANGES, HERMES_CONFIG),
       into(HERMES_CONFIG),
       copiesAway(/(?<![-\w])(?:cp|mv|install|ln|rsync)\s/, HERMES_CONFIG),
-      afterCd((dir) => /\.hermes\/?$/.test(dir), anyOf(inOne(anyOf(CHANGES, /(?<![-\w])cp\s/), /config\.yaml/), />\s*["']?(?:\.\/)?config\.yaml/)),
-      inOne(/\bhermes\s+config\s+set\b/, /base_url|api_base|api_key|provider|\b8787\b/),
+      afterCd(inHermes, anyOf(inOne(anyOf(CHANGES, /(?<![-\w])cp\s/), /config\.yaml/), />\s*["']?(?:[\w.-]+\/)*config\.yaml/)),
+      // A profile is named by `-p` or is a command of its own: `coder config set …`.
+      inOne(within(/\bhermes\b/, /\sconfig\s+set\b/), /base_url|api_base|api_key|provider|\b8787\b/),
+      /\bconfig\s+set\s+\S*(?:base_url|api_base)\b/,
       within(/\bhermes\b/, /\s--base-url\b/),
     ),
     reason: "Stops the guard, changes its log or settings, reads its keys or points the agent past it",
