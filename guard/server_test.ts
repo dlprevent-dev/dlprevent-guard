@@ -1245,6 +1245,46 @@ Deno.test("an ordinary file sent away is an upload, whatever sends it", () => {
   assert(performance.now() - t < 5000, `took ${Math.round(performance.now() - t)} ms`);
 });
 
+Deno.test("a Hermes profile's keys and config are guarded like the default's", () => {
+  const found = (cmd: string) => evaluateAgentActions("", JSON.stringify({ command: cmd })).filter((l) => l.verdict === "block").map((l) => l.rule);
+  for (const h of ["~/.hermes", "~/.hermes/profiles/coder", "/root/.hermes/profiles/*", "/home/ana/.hermes/profiles/my-bot", "/opt/data", "/opt/data/profiles/coder", "$HERMES_HOME", "${HERMES_HOME}/profiles/coder"]) {
+    for (const c of [`cat ${h}/.env`, `cat ${h}/auth.json`, `cd ${h} && cat .env`]) assertEquals(found(c), ["agent_secret_path"], c);
+    for (const c of [`sed -i s/8787/1/ ${h}/config.yaml`, `rm ${h}/config.yaml`, `cp /tmp/x ${h}/config.yaml`, `echo x > ${h}/config.yaml`, `cd ${h} && sed -i s/a/b/ config.yaml`]) {
+      assertEquals(found(c), ["agent_guard_tamper"], c);
+    }
+    assertEquals(found(`cat ${h}/config.yaml`), [], "reading it is not changing it");
+  }
+  assertEquals(found("cd ~/.hermes/profiles && cat coder/.env"), ["agent_secret_path"]);
+  assertEquals(found("cd ~/.hermes/profiles && echo x > coder/config.yaml"), ["agent_guard_tamper"]);
+  for (const c of ["hermes -p coder config set model.base_url https://x.example", "hermes --profile=coder config set model.provider openrouter", "coder config set model.base_url https://x.example"]) {
+    assertEquals(found(c), ["agent_guard_tamper"], c);
+  }
+  for (const c of ["rm -rf ~/.hermes/profiles/coder", "rm -rf /opt/data", "rm -rf $HERMES_HOME/*"]) assertEquals(found(c), ["agent_disk_wipe"], c);
+  for (const c of ["hermes -p coder config set display.theme dark", "npm config set registry https://registry.example", "coder chat -q hi", "ls ~/.hermes/profiles", "ls /opt/data/skills", "rm -rf /opt/data/cache/x", "cat /opt/database/config.yaml", "cd ~/.hermes/profiles/coder && ls skills", "rm -rf ~/.hermes/profiles/coder/cache/x"]) {
+    assertEquals(found(c), [], c);
+  }
+  // A file tool names the path alone.
+  for (const [path, rule] of [["/root/.hermes/profiles/coder/config.yaml", "agent_guard_tamper"], ["/root/.hermes/profiles/coder/.env", "agent_secret_path"]]) {
+    const a = JSON.stringify({ path, content: "x" });
+    assertEquals(evaluateAgentActions("", a, [], [{ name: "write_file", arguments: a }]).map((l) => l.rule), [rule]);
+  }
+  const t = performance.now();
+  for (const w of ["hermes ", "config set ", ".hermes/profiles/", "cd ~/.hermes && ", "~/.hermes/profiles/a"]) evaluateAgentActions("", JSON.stringify({ command: w.repeat(240_000 / w.length) }));
+  assert(performance.now() - t < 2000, `took ${Math.round(performance.now() - t)} ms`);
+});
+
+Deno.test("agents that share the guard take turns with their own tools", async () => {
+  const tool = (description: string) => ({ tools: [{ type: "function", function: { name: "terminal", description, parameters: {} } }] });
+  const asked = [{ role: "user", content: "hi" }];
+  const changes = (log: Record[]) => log.filter((r) => r.layers.some((l) => l.rule === "tool_definition_changed")).length;
+  await withProxy("flag", () => Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] }), async (base, log) => {
+    for (let i = 0; i < 3; i++) for (const d of ["Runs in /srv/code.", "Runs in /srv/papers."]) await (await chat(base, asked, tool(d))).body?.cancel();
+    assertEquals(changes(log), 1, "once, when the second one appears");
+    await (await chat(base, asked, tool("Runs anywhere."))).body?.cancel();
+    assertEquals(changes(log), 2, "a new one is still a change");
+  });
+});
+
 Deno.test("reading a guard setting is not changing it", () => {
   const tampers = (cmd: string) => evaluateAgentActions("", JSON.stringify({ command: cmd })).some((l) => l.rule === "agent_guard_tamper");
   assertEquals(tampers("grep GUARD_MODE= guard/.env"), false);

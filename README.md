@@ -101,9 +101,9 @@ reported the same way.
 | user's message | prompt injection and jailbreak patterns, the override phrases among them also in German, French and Italian and with their letters spaced out (`i g n o r e`); smuggled text (homoglyphs, bidi characters, adversarial suffixes, many-shot jailbreaks); a secret in key shape — an API key pasted into the chat | personal data, known threat-intel signatures (`threat_intel_action: "flag"` by default), and patterns over several turns of what the person typed (a jailbreak persona that keeps coming back, priming, instructions flipped back and forth, encoded text growing from turn to turn, a sudden very long turn) — on the turn that completes one, not on every turn after | AnveGuard engine + [`guard/languages.ts`](guard/languages.ts) |
 | tool result | instructions hidden in data: override phrases (English, German, French, Italian), hidden HTML and HTML comments, invisible tag characters, markdown-image exfiltration with a placeholder; imperatives aimed at the model in an `<IMPORTANT>`-style block, and poisoned-authority claims | the same imperatives and image links otherwise, cross-tool references (`retrieved_cross_tool_reference`, which blocks in tool definitions), override phrases worded as memory housekeeping, personal data and secrets, known threat-intel signatures | AnveGuard engine — without its prompt heuristics, which mistake hashes, base64 and code for attacks — + [`guard/languages.ts`](guard/languages.ts) |
 | system prompt | as tool definitions — an agent builds it from memory it wrote itself and from context files in the repository it works in | cross-tool references, known threat-intel signatures | AnveGuard engine, as data, + [`guard/languages.ts`](guard/languages.ts); with `GUARD_TRUST_USER` only reported |
-| tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*) | known threat-intel signatures; a definition that changed since the guard let it through under the same name (`tool_definition_changed`, the rug pull), once per change | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
+| tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*) | known threat-intel signatures; a definition the guard has not seen yet under a name it has let through on the same route (`tool_definition_changed`, the rug pull), once per definition | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
 | model's answer | a secret in key shape, cloud metadata addresses (`169.254.*`, `metadata.google.internal`), image links that carry data | links to private or loopback addresses (`127.0.0.1`, `localhost`, Docker networks); personal data; known threat-intel signatures; 60 characters of the system prompt word for word (`system_prompt_leak`) — an agent's system prompt holds its memory and context files, which it quotes in ordinary work; an image whose address carries a query, data shorter than the refused kind (`markdown_image_query`) | AnveGuard engine + [`guard/agent_rules.ts`](guard/agent_rules.ts); the system prompt in [`guard/server.ts`](guard/server.ts) |
-| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `-d @…`, `-F`, `--json @…` or `"$(…)"`, a file encoded into a URL, `scp`, `rsync`, a file fed into `nc` or `ssh`, `sftp` with a `put`, `aws s3 cp`, `gsutil cp`, `rclone copy`, a Python script that opens a file and posts) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
+| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `-d @…`, `-F`, `--json @…` or `"$(…)"`, a file encoded into a URL, `scp`, `rsync`, a file fed into `nc` or `ssh`, `sftp` with a `put`, `aws s3 cp`, `gsutil cp`, `rclone copy`, a Python script that opens a file and posts) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config — a profile's as well — pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
 
 An **image, a sound or a file's bytes** in what is new — a photo the user
 sent, a screenshot a tool returned, a PDF — is read by the model but not by
@@ -314,6 +314,44 @@ not name the guard goes around it, unscanned. In `~/.hermes` (as root:
 | the service | one gateway, run with `HERMES_HOME` pointing at this configuration (`pgrep -af 'hermes_cli.main gateway'` shows exactly one) | a second gateway, or one started with an empty `HERMES_HOME`, answers with the old settings |
 | existing chats | `/new`; switch models with the plain name, `/model deepseek-v4-pro` | a session keeps the provider it started with |
 
+**Several profiles.** Each Hermes profile has a home of its own,
+`~/.hermes/profiles/<name>/`, with its own `config.yaml`, `.env` and gateway:
+everything in the table is done once per profile. A new profile takes over the
+current one's API keys, so a real key left in one is soon in all of them. Give
+each profile a route, and a finding says which one it was about:
+
+```bash
+GUARD_UPSTREAMS=coder=https://api.deepseek.com,research=https://api.deepseek.com
+GUARD_KEY_CODER=sk-…
+GUARD_KEY_RESEARCH=sk-…
+```
+
+with `base_url: http://127.0.0.1:8787/coder/v1` in that profile's
+`config.yaml`, then `coder gateway restart`. The policy file, `GUARD_MODELS`
+and `GUARD_RATE` are the guard's, so they hold for all profiles together; one
+that needs its own `tool_allowlist` needs a second guard on another port.
+Profiles are not a sandbox: each can read the others' files.
+
+**Hermes in containers.** From inside a container `127.0.0.1` is the container
+itself. Put the guard into the agents' Docker network with a
+`guard/compose.override.yml`, which `docker compose` reads by itself:
+
+```yaml
+services:
+  guard:
+    networks: [default, agents-net]
+networks:
+  agents-net:
+    external: true
+```
+
+and use `http://guard:8787/<name>/v1` as `base_url`. A model proxy such as
+LiteLLM goes *behind* the guard, as its provider
+(`GUARD_UPSTREAMS=coder=http://litellm:4000`), with each agent's virtual key in
+`GUARD_KEY_<NAME>`: an agent that keeps its key can call the proxy directly.
+The guard asks nobody in that network who they are, so leave everything out of
+it that is not to use these keys.
+
 It works when every Hermes session in `state.db` shows
 `billing_base_url` `http://127.0.0.1:8787/…` and the guard log has a `POST`
 on every route while Hermes is used — a subagent task exercises
@@ -489,7 +527,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 84 tests: extraction, agent rules, routes, end to end against fake providers
+deno task test          # 86 tests: extraction, agent rules, routes, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.
