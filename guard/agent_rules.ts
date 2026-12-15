@@ -651,7 +651,7 @@ export function uploadTargets(calls: string): string[] | undefined {
     // A `;` or `&` inside quotes does not end the command: what comes after
     // it may be a second address.
     // A quoted header is one word: the time in `X-Time: 1734300000` is no address.
-    const open = arg.replace(QUOTED, (q) => /^.[\w-]+: [^$`]*$/.test(q) ? q.replace(/\s/g, "_") : q.replace(/[\n;&|]/g, " "));
+    const open = arg.replace(QUOTED, (q) => /^.[\w-]+: [^$`]*$/.test(q) ? q.replace(/[\s;&|]/g, "_") : q.replace(/[\n;&|]/g, " "));
     // Any ssh counts only beside one that sends: `ssh h uptime` is no upload.
     const shell = SSH_SENDS.test(arg) || SFTP_SENDS.test(arg);
     for (const [seg, tool] of asTheShellSees(open).matchAll(/\b(curl|wget|scp|rsync|aws|rclone|gsutil|gcloud|(?:nc|ncat|netcat|ssh|sftp)(?=\s))\b[^\n;&|]*/g)) {
