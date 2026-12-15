@@ -83,13 +83,21 @@ export interface Record {
 const MAX_REASON = 160;
 const MAX_ORIGIN = 64;
 
+/** Upstream's settings and the guard's own. */
+export interface GuardSettings extends PolicySettings {
+  /** Rules that only report, by name: a finding of one never refuses. For an
+   *  operator whose agent does one of these things for a living, without
+   *  taking the whole guard down to flag mode. */
+  report_only_rules?: string[];
+}
+
 /** What the guard turns on beyond upstream's defaults: DLP on what goes to
  *  the model, and links in what comes back. Both only flag — a DLP hit is
  *  a finding, not a reason to stop the agent mid-task. Threat-intel
  *  signatures also flag by default: tags like `<system>` or `<note>` and
  *  terms like `debug mode` or `service_role key` occur in ordinary XML,
  *  code and documentation. A policy file can override any of it. */
-export const GUARD_SETTINGS: PolicySettings = {
+export const GUARD_SETTINGS: GuardSettings = {
   ...DEFAULT_SETTINGS,
   enable_pii_detection: true,
   pii_action: "flag",
@@ -611,7 +619,7 @@ interface Context {
 /** Scan one piece. Tool results go through the retrieved-content scanner
  *  on top of the ordinary input scan: instructions hidden in a web page or
  *  a file are the injection an agent actually falls for. */
-export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}): Promise<Scanned> {
+export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {}): Promise<Scanned> {
   // Upstream's role-tag rules, `(^|\n)\s*…`, start at every line and read
   // all the blank space after it: 400 KB of empty lines held the guard for
   // minutes, every other request with it. A long run of blank space is read
@@ -651,7 +659,7 @@ export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}
     if (settings.enable_egress_filter && !acts.some((l) => l.rule === "agent_markdown_exfil") && IMAGE_QUERY.test(p.text)) {
       own.push({ layer: "egress", rule: "markdown_image_query", verdict: "flag", reason: "Output shows an image whose address carries a query: what is in it leaves when the image loads." });
     }
-    const layers = [...own, ...acts];
+    const layers = reportOnly([...own, ...acts], settings);
     return { verdict: layers.length ? aggregate(layers, settings) : r.verdict, layers };
   }
   // A tool result is data, not a prompt. Upstream's heuristics look for
@@ -685,7 +693,7 @@ export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}
   // The trained classifier in shadow mode says `allow`, and an `allow` never
   // reaches the log: what shadow mode is for went unseen. A report here.
   const kept = tame(r.layers).map((l) => l.rule === "trained_classifier" && l.verdict === "allow" ? { ...l, verdict: "flag" as Verdict } : l);
-  const layers = [...kept];
+  let layers = [...kept];
   // The languages upstream does not read, and letters spaced out to slip
   // past either list, with upstream's action for an injection. Nothing to
   // redact here, so `sanitize` refuses, as upstream does without spans. Left
@@ -738,6 +746,7 @@ export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}
     );
     layers.push(...found);
   }
+  layers = reportOnly(layers, settings);
   // The verdict is the kept layers': upstream's counts what was filtered out.
   const verdict = layers.length || tool || kept.length < r.layers.length ? aggregate(layers, settings) : r.verdict;
   if (verdict !== "sanitize") return { verdict, layers };
@@ -791,6 +800,11 @@ function withoutStanding(settings: PolicySettings, typed: Turn[]): PolicySetting
 /** A block that may be a false positive: reported, never refused. */
 const soften = (l: LayerVerdict): LayerVerdict => l.verdict === "block" ? { ...l, verdict: "flag" } : l;
 
+/** `report_only_rules` applied. Upstream names the same rule
+ *  `…:normalized` when it fired on the text with its disguises removed. */
+const reportOnly = (layers: LayerVerdict[], settings: GuardSettings): LayerVerdict[] =>
+  layers.map((l) => settings.report_only_rules?.includes(l.rule?.replace(/:normalized$/, "") ?? "") ? soften(l) : l);
+
 /** What the guard could not scan. A `block`: in block mode nothing passes
  *  unread — whoever can make a scan throw would otherwise have a way past
  *  every rule (pentest 11c3/vuln-0004). Flag mode forwards it like any other. */
@@ -806,7 +820,7 @@ const failure = (direction: Direction, blocked: boolean, model?: string, upstrea
 
 /** `scan`, but a piece the guard cannot scan is a finding, not waved
  *  through — and the rest of the request is still scanned. */
-async function judge(p: Piece, settings: PolicySettings, ctx: Context = {}): Promise<Scanned> {
+async function judge(p: Piece, settings: GuardSettings, ctx: Context = {}): Promise<Scanned> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   // A classifier that takes the request and never answers would hold every
   // request after it: upstream's call to it has no time limit.
@@ -914,7 +928,7 @@ export interface Config {
    *  subdomains of x.ch. */
   uploadHosts?: string[];
   log: string;
-  settings: PolicySettings;
+  settings: GuardSettings;
   /** What an agent may spend (OWASP LLM10). Kept in both modes: a limit
    *  someone set is not a guess that may be wrong. */
   limits?: Limits;
@@ -1352,9 +1366,16 @@ function refusal(rec: Record, anthropic: boolean): Response {
 
 // ---------- start ---------------------------------------------------------
 
-async function loadSettings(path: string | undefined): Promise<PolicySettings> {
+async function loadSettings(path: string | undefined): Promise<GuardSettings> {
   if (!path) return GUARD_SETTINGS;
-  return { ...GUARD_SETTINGS, ...JSON.parse(await Deno.readTextFile(path)) };
+  const own = JSON.parse(await Deno.readTextFile(path));
+  const only = own.report_only_rules;
+  // As a string, `includes` would take part of a name for the name.
+  if (only !== undefined && !(Array.isArray(only) && only.every((r) => typeof r === "string"))) {
+    console.error("GUARD_POLICY: report_only_rules must be a list of rule names");
+    Deno.exit(1);
+  }
+  return { ...GUARD_SETTINGS, ...own };
 }
 
 if (import.meta.main) {
@@ -1411,6 +1432,7 @@ if (import.meta.main) {
   console.log(`dlprevent-guard on ${hostname}:${port}, mode ${mode}${cfg.trustUser ? ", user trusted" : ""}, log ${cfg.log}`);
   if (fallback) console.log(`  /v1/…  -> ${fallback.url}, ${keyOf(fallback)}`);
   for (const [n, u] of Object.entries(routes)) console.log(`  /${n}/…  -> ${u.url}, ${keyOf(u)}`);
+  if (cfg.settings.report_only_rules?.length) console.log(`  only reported: ${cfg.settings.report_only_rules.join(", ")}`);
   if (models.length) console.log(`  models: ${models.join(", ")}`);
   if (limits.maxTokens || limits.perMinute) console.log(`  at most ${limits.maxTokens ?? "any"} tokens an answer, ${limits.perMinute ?? "any"} requests a minute`);
   const handle = handler(cfg, write);
