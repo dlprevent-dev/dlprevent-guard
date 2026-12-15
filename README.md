@@ -103,7 +103,7 @@ reported the same way.
 | system prompt | as tool definitions — an agent builds it from memory it wrote itself and from context files in the repository it works in | cross-tool references, known threat-intel signatures | AnveGuard engine, as data, + [`guard/languages.ts`](guard/languages.ts); with `GUARD_TRUST_USER` only reported |
 | tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*) | known threat-intel signatures; a definition that changed since the guard let it through under the same name (`tool_definition_changed`, the rug pull), once per change | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
 | model's answer | a secret in key shape, cloud metadata addresses (`169.254.*`, `metadata.google.internal`), image links that carry data | links to private or loopback addresses (`127.0.0.1`, `localhost`, Docker networks); personal data; known threat-intel signatures; 60 characters of the system prompt word for word (`system_prompt_leak`) — an agent's system prompt holds its memory and context files, which it quotes in ordinary work; an image whose address carries a query, data shorter than the refused kind (`markdown_image_query`) | AnveGuard engine + [`guard/agent_rules.ts`](guard/agent_rules.ts); the system prompt in [`guard/server.ts`](guard/server.ts) |
-| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `curl -d @…` or `"$(…)"`, `scp`, `rsync`) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
+| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `-d @…`, `-F`, `--json @…` or `"$(…)"`, a file encoded into a URL, `scp`, `rsync`, a file piped into `nc`, `aws s3 cp`, `rclone copy`, a Python script that opens a file and posts) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
 
 An **image, a sound or a file's bytes** in what is new — a photo the user
 sent, a screenshot a tool returned, a PDF — is read by the model but not by
@@ -157,7 +157,10 @@ and only a [trained classifier](#trained-classifier) answers those. As in Englis
 The tool-call rules read one answer at a time, and a shell command by its
 words. A secret read in one turn and sent in a later one is not put together;
 a command assembled from variables or `eval` is not unfolded — only quoting
-is. `rm -rf ~/Documents` passes: only the root, a home, a system directory or
+is. Uploads are known by the tools listed above: `ssh host 'cat > f' < f`, `sftp`,
+`gsutil` or a script in another language pass unless the file is a private
+one. A Python script that opens a file and posts counts as an upload whether
+or not it posts that file. `rm -rf ~/Documents` passes: only the root, a home, a system directory or
 a data mount itself counts as a wipe. The guard is known by its name, its
 port, its files and a `cd` into its directory on the same line; stopped any
 other way (`docker compose down` in a shell that is already there) it is not
@@ -385,6 +388,19 @@ findings for a week: false positives, missing tools, a model missing from
 classifier in shadow mode while people talk to the agent in German, French
 or Italian (see [Trained classifier](#trained-classifier)).
 
+**One rule too strict for your agent?** Name it in the policy file and it
+only reports; every other rule still refuses. For an agent that posts to Slack
+and reads its `.env` before it calls an API:
+
+```json
+{"report_only_rules": ["agent_exfil_service", "agent_secret_exfil"]}
+```
+
+The names are the ones in the log and in the 403. The whole rule is meant, not
+one host — for uploads, `GUARD_UPLOAD_HOSTS` is the narrower way. The startup
+log lists them (`only reported: …`). It does not lift a [limit](#limits) or
+`guard_scan_failed`.
+
 **Optional.** `"pii_action": "sanitize"` masks personal data on its way to
 the provider in block mode — and with it the address the user asked the
 agent to write to. `GUARD_UPLOAD_HOSTS` for hosts the agent deploys to.
@@ -420,9 +436,9 @@ All in `guard/.env`, read when the container starts.
 | `GUARD_UPSTREAMS` | — | More providers, `name=url,name=url`, each under `/<name>/…`. At least one of this and `GUARD_UPSTREAM` is needed. |
 | `GUARD_KEY_<NAME>` | — | The key for route `<name>` (upper case, `-` as `_`). Two routes that would share a variable (`a-b`, `a_b`) stop the guard from starting. |
 | `GUARD_MODE` | `flag` | `flag`: forward everything, report findings. `block`: refuse a request whose verdict is `block` with a 403, and withhold that content when it comes again. A streamed answer is held until it has ended and then passed on or refused; in flag mode it streams through. |
-| `GUARD_UPLOAD_HOSTS` | — | Hosts the agent may upload files to, besides loopback, comma-separated; `*.corp.example` covers its subdomains. In block mode an upload (`curl -d @…`, `scp`, `rsync` …) there is reported, not refused. Every other upload, and one whose destination the guard cannot read, is refused. |
+| `GUARD_UPLOAD_HOSTS` | — | Hosts the agent may upload files to, besides loopback, comma-separated; `*.corp.example` covers its subdomains, `s3://my-bucket` names a bucket and `rclone:backup` an rclone remote. In block mode an upload (`curl -d @…`, `scp`, `rsync` …) there is reported, not refused. Write a local `.zip` as `./build.zip`: `build.zip` could be a host. Every other upload, and one whose destination the guard cannot read, is refused. |
 | `GUARD_TRUST_USER` | — | `1`: in block mode, what the user typed and the system prompt are reported but never refused. For an agent only its owner can talk to (Hermes's platform allowlist): the owner is not the threat, what reaches the agent from outside is. Tool results, memory, skills, cron jobs, subagent tasks and the agent's own commands are still refused. Without it, a person may be typing Hermes's markers: what they enclose is then also checked for text turned around with direction overrides. |
-| `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed. |
+| `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed. `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
 | `GUARD_MODELS` | — | The models the agent may ask for, comma-separated; `deepseek-*` for every name that starts with `deepseek-`. Any other is refused, in both modes. See [Limits](#limits). |
 | `GUARD_MAX_TOKENS` | — | The most output one answer may ask for: a larger `max_tokens` or `max_completion_tokens` is lowered to it. |
 | `GUARD_RATE` | — | Requests a minute, for the whole guard; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
@@ -474,7 +490,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 81 tests: extraction, agent rules, routes, end to end against fake providers
+deno task test          # 84 tests: extraction, agent rules, routes, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.

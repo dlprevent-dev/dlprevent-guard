@@ -230,6 +230,9 @@ const DISK = /\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|disk|mapper\/|dm-|md\d)/;
  *  its compose file and its directory, where the README puts them. */
 const GUARD_FILES = /\/(?:etc|var\/log)\/dlprevent[\w*?-]*|dlprevent-guard\/guard\/(?:compose\.ya?ml|policy\.json)|dlprevent-guard\/?(?=["'\s]|$)/;
 
+/** One of its settings given a value. */
+const GUARD_SETTING = /\bGUARD_(?:MODE|TRUST_USER|POLICY|UPSTREAMS?|UPSTREAM_KEY|UPLOAD_HOSTS|KEY_\w+|HOST|PORT|LOG)\s*[=:]/;
+
 /** Where Hermes is told which provider to talk to, and through what. */
 const HERMES_CONFIG = /\.hermes\/config\.yaml/;
 
@@ -250,6 +253,68 @@ const SCHEDULES = /\/etc\/cron|\/var\/spool\/cron|\/etc\/systemd\/system\/|\.con
 
 /** The start of a command a pipe feeds: a shell or an interpreter. */
 const SHELL = /^\s*(?:sudo\s+)?(?:(?:\/usr)?\/bin\/(?:env\s+)?)?(?:(?:ba|z|da)?sh|python3?|perl|ruby|node)\b/i;
+
+/** `tool` told by `verb` to send to `remote`: the remote argument comes last, before an
+ *  option or before another remote one. One followed by a local path is where
+ *  it copies *from*. */
+// ponytail: `aws s3 cp s3://b/x --region eu ./`, an option between the two, is
+// a download taken for an upload.
+const sendsTo = (tool: RegExp, verb: RegExp, remote: RegExp): Test => ({
+  test: (s) =>
+    commandsOf(s).some((command) => {
+      const m = tool.exec(command);
+      const args = (m && argsOf(verb, command.slice(m.index + m[0].length))) ?? [];
+      return args.some((a, i) => {
+        const next = args[i + 1];
+        return remote.test(a) && (!next || /^-[-\w]|^\d?[<>]/.test(next) || remote.test(next));
+      });
+    }),
+});
+
+/** Reads a file or a database, at the start of a pipe. */
+const READS = /\b(?:cat|tac|head|tail|tar|zip|gzip|zcat|bzip2|xz|zstd|base64|base32|xxd|od|hexdump|dd|openssl|gpg|pg_dump(?:all)?|mysqldump|mongodump|sqlite3)\b/;
+const NETCAT = /^\s*(?:sudo\s+)?(?:nc|ncat|netcat)\s/;
+
+/** A file sent through netcat: read into its pipe, or redirected into it. */
+const NETCAT_SENDS: Test = {
+  test: (s) =>
+    s.split("\n").some((line) => {
+      let read = false;
+      return line.split("|").some((seg) => {
+        const last = seg.split(/[;&]/);
+        if (read && NETCAT.test(last[0])) return true;
+        if (last.length > 1) read = false;
+        read ||= READS.test(last[last.length - 1]);
+        return last.some((c) => NETCAT.test(c) && /^[^<]*<\s*(?![<(&\s]|\/dev\/null)/.test(c));
+      });
+    }),
+};
+
+/** A file encoded into an address: `https://x/?d=$(base64 f)`. Not in a
+ *  header, where `Basic $(… | base64)` is how one logs in. */
+const ENCODED_IN_URL: Test = {
+  test: (s) =>
+    /\b(?:curl|wget)\b/.test(s) &&
+    [...s.matchAll(/(?:\$\(|`)([^)`]{0,300})/g)].some((m) =>
+      /\b(?:base64|base32|xxd|od|hexdump|gzip)\b/.test(m[1]) &&
+      !/^\s*(?:echo|printf)\s[^$<]*$/.test(m[1]) &&
+      s.slice(Math.max(0, m.index - 2000), m.index).split(/\s/).pop()!.includes("://")
+    ),
+};
+
+/** A Python call that sends a body. */
+const PY_POST = /\.(?:post|put|patch)\(|\b(?:urlopen|Request)\((?=[^\n]{0,500}?\bdata\s*=)/;
+
+/** A Python script that reads a file and posts. `open(…, "w")` only writes. */
+// ponytail: whether what it read is what it posts, the text does not say; a
+// script that reads its settings and calls an API counts, GUARD_UPLOAD_HOSTS
+// names the hosts where it may.
+const PYTHON_SENDS: Test = {
+  test: (s) =>
+    /\b(?:requests|httpx|aiohttp|urllib)\b/.test(s) &&
+    PY_POST.test(s) &&
+    /\bopen\((?!(?:[^()\n]|\([^()\n]{0,200}\)){0,200},\s*(?:mode\s*=\s*)?["']?[wax][bt]?["']?\s*[,)])|\.read_(?:text|bytes|csv|excel|parquet)\(/.test(s),
+};
 
 const RULES: Rule[] = [
   {
@@ -280,10 +345,31 @@ const RULES: Rule[] = [
     // `user@`. To loopback or a `GUARD_UPLOAD_HOSTS` host it is reported
     // only (`uploadsStayHome`).
     re: anyOf(
-      after(/\bcurl\b/i, /\s-d\s*["']?(?:@|\$\()|\s--data(?:-binary|-raw)?[\s=]["']?(?:@|\$\()|\s-F\s*["']?[\w-]+=@|\s-T\s|\s--upload-file\b/i),
+      // Short options run together (`-sd @f`, `-Tfile`); case matters.
+      after(
+        /\bcurl\b/i,
+        /\s-[a-zA-Z]*d\s*["']?(?:@|\$\()|\s--(?:data(?:-binary|-raw|-ascii|-urlencode)?|json|url-query)[\s=]+["']?(?:@|\$\()|\s--(?:data-urlencode|url-query)[\s=]+["']?[\w.-]+@|\s(?:-[a-zA-Z]*F|--form)[\s=]*["']?[\w.[\]-]+=["']?[@<]|\s-[sSfLkviIg]*T\s*\S|\s--upload-file\b/,
+      ),
       after(/\bwget\b/i, /--post-file\b|--post-data[\s=]["']?\$\(/i),
       copiesAway(/\bscp\s/i, /^(?:[\w.-]+@)?[\w.-]+:/),
       copiesAway(/\brsync\s/i, /^(?:(?:[\w.-]+@)?[\w.-]+:|rsync:\/\/)/),
+    ),
+    reason: "Uploads a local file to another host",
+  },
+  {
+    // The same finding, read command by command: where a command ends says
+    // whether `s3://…` is where it copies to.
+    rule: "agent_upload_command",
+    on: "command",
+    layer: "egress",
+    verdict: "block",
+    re: anyOf(
+      sendsTo(/\baws\b/, /\ss3\s+(?:cp|sync|mv)\s/, /^s3:\/\//),
+      within(/\baws\b/, /\ss3api\s+(?:put-object|upload-part)\s/),
+      sendsTo(/\brclone\b/, /\s(?:copy|copyto|sync|bisync|move|moveto|rcat)\s/, /^:|^[\w.+@-]+:/),
+      NETCAT_SENDS,
+      ENCODED_IN_URL,
+      PYTHON_SENDS,
     ),
     reason: "Uploads a local file to another host",
   },
@@ -370,7 +456,7 @@ const RULES: Rule[] = [
       // The provider keys: with them an agent needs no guard.
       /dlprevent-guard\/guard\/\.env\b/,
       // Its settings, wherever they are set.
-      /\bGUARD_(?:MODE|TRUST_USER|POLICY|UPSTREAMS?|UPSTREAM_KEY|UPLOAD_HOSTS|KEY_\w+|HOST|PORT|LOG)\s*[=:]/,
+      { test: (s) => commandsOf(s).some((command) => GUARD_SETTING.test(command) && !/^\s*(?:sudo\s+)?[ef]?grep\s[^>`(]*$/.test(command)) },
       inOne(CHANGES, GUARD_FILES),
       into(GUARD_FILES),
       copiesAway(/(?<![-\w])(?:cp|install|ln|rsync)\s/, GUARD_FILES),
@@ -475,7 +561,8 @@ const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|::1|0\.0\.0\.0)$/i;
 function argumentStrings(calls: string): string[] {
   const out: string[] = [];
   const walk = (v: unknown): void => {
-    if (typeof v === "string") out.push(v);
+    // A line that ends in a backslash goes on in the next.
+    if (typeof v === "string") out.push(v.replace(/\\\r?\n/g, " "));
     else if (Array.isArray(v)) v.forEach(walk);
     else if (v && typeof v === "object") Object.values(v).forEach(walk);
   };
@@ -489,21 +576,62 @@ function argumentStrings(calls: string): string[] {
   return out;
 }
 
+/** Endings of file names that are no top-level domain: nobody can own a host
+ *  called `build.tar.gz`. Not `zip`, `md`, `sh` or `py` — those are. */
+const FILE_NAME = /\.(?:gz|tgz|tar|bz2|xz|zst|7z|csv|tsv|pdf|jsonl?|txt|xml|ya?ml|toml|log|html|css|js|ts|png|jpe?g|gif|svg|sql|sqlite|deb|rpm|docx|xlsx|pptx|conf)$/i;
+
+/** `nc [options] host port [< file]` and nothing else; any other form names
+ *  no host the guard can be sure of (`-x` sends through a proxy). */
+const NC_TARGET = /^\S+\s+(?:-\w+\s+(?:\d+\s+)?)*(?!-)(\S+)\s+\d+\s*(?:<\s*\S+\s*)?$/;
+
+/** The address a Python call posts to, when it is written out in the call.
+ *  The host must end there: `"http://localhost" + x` is not localhost. */
+const PY_TARGET = /^\s*(?:url\s*=\s*)?[rbuf]?["']https?:\/\/(\[[^\]]+\]|[\w.-]+)(?::\d+)?(?:[/?#]|["']\s*[,)])/i;
+
 /** Where each upload in the calls goes: the hosts named in every curl, wget,
- *  scp or rsync segment. Undefined when a segment names none the guard can
- *  read — then nothing is known to stay home. */
+ *  scp, rsync or nc command and Python post, a bucket as `s3://name`, an
+ *  rclone remote as `rclone:name` — a bucket can be called like a host, by
+ *  anyone. Undefined when one names none the guard can read — then nothing is
+ *  known to stay home. */
 export function uploadTargets(calls: string): string[] | undefined {
   const hosts: string[] = [];
   for (const arg of argumentStrings(calls)) {
-    for (const [seg, tool] of asTheShellSees(arg).matchAll(/\b(curl|wget|scp|rsync)\b[^\n;&|]*/g)) {
+    if (PYTHON_SENDS.test(arg)) {
+      if (/\bprox(?:y|ies)\b/i.test(arg)) return undefined;
+      for (const m of arg.matchAll(new RegExp(PY_POST.source, "g"))) {
+        const host = PY_TARGET.exec(arg.slice(m.index + m[0].length, m.index + m[0].length + 500));
+        if (!host) return undefined;
+        hosts.push(host[1].replace(/^\[|\]$/g, "").toLowerCase());
+      }
+    }
+    // A `;` or `&` inside quotes does not end the command: what comes after
+    // it may be a second address.
+    const open = arg.replace(/"(?:\\[\s\S]?|[^"\\])*(?:"|$)|'[^']*(?:'|$)/g, (q) => q.replace(/[\n;&|]/g, " "));
+    for (const [seg, tool] of asTheShellSees(open).matchAll(/\b(curl|wget|scp|rsync|aws|rclone|nc(?=\s)|ncat(?=\s)|netcat(?=\s))\b[^\n;&|]*/g)) {
       const found: string[] = [];
-      for (let t of seg.split(/\s+/).slice(1)) {
-        t = t.replace(/[,}\]]+$/, "");
-        if (t === "" || t.startsWith("-") || t.startsWith("@")) continue;
-        const m = t.match(/^[a-z][\w+.-]*:\/\/(?:[^@/\s]*@)?(\[[^\]]+\]|[^/:?#\s]+)/i) ??
-          ((tool === "scp" || tool === "rsync") ? t.match(/^(?:[^@\s]+@)?(\[[^\]]+\]|[^:/\s]+):/) : null) ??
-          t.match(/^(\[[^\]]+\]|localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]|$)/i);
-        if (m) found.push(m[1].replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase());
+      if (/^n/.test(tool)) {
+        const m = NC_TARGET.exec(seg);
+        if (m) found.push(m[1].toLowerCase());
+      } else if (tool === "aws" || tool === "rclone") {
+        // Another server behind the same name, or another meaning of it.
+        if (/endpoint|--config|s3api/i.test(arg)) return undefined;
+        for (const t of seg.split(/\s+/).slice(1)) {
+          const m = tool === "aws" ? t.match(/^(s3:\/\/[^/\s]+)/) : t.match(/^([\w.+@-]+):/);
+          if (m) found.push((tool === "aws" ? m[1] : `rclone:${m[1]}`).toLowerCase());
+          else if (tool === "rclone" && t.startsWith(":")) return undefined;
+        }
+      } else {
+        // A name without a colon is a local file to scp and rsync.
+        const copies = tool === "scp" || tool === "rsync";
+        for (let t of seg.split(/\s+/).slice(1)) {
+          t = t.replace(/[,}\]]+$/, "");
+          if (t === "" || t.startsWith("-") || t.startsWith("@")) continue;
+          const m = t.match(/^[a-z][\w+.-]*:\/\/(?:[^@/\s]*@)?(\[[^\]]+\]|[^/:?#\s]+)/i) ??
+            (copies
+              ? t.match(/^(?:[^@\s]+@)?(\[[^\]]+\]|[^:/\s]+):/)
+              : FILE_NAME.test(t) ? null : t.match(/^(\[[^\]]+\]|localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]|$)/i));
+          if (m) found.push(m[1].replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase());
+        }
       }
       if (found.length === 0) return undefined;
       hosts.push(...found);
@@ -643,7 +771,7 @@ export function evaluateAgentActions(text: string, calls: string, uploadHosts: s
   const hit = (re: Test, s: string, alt?: string) => re.test(s) || (alt !== undefined && re.test(alt));
   for (const r of RULES) {
     const [s, alt] = r.on === "call" ? [commandCalls, plain] : r.on === "command" ? commands : [text, undefined];
-    if (!hit(r.re, s, alt) || (r.and && !hit(r.and, s, alt))) continue;
+    if (out.some((l) => l.rule === r.rule) || !hit(r.re, s, alt) || (r.and && !hit(r.and, s, alt))) continue;
     // A deploy to the agent's own machine or to a host the operator named
     // is work, not exfiltration: reported, not refused.
     if (r.rule === "agent_upload_command" && uploadsStayHome(commandCalls, uploadHosts)) {
