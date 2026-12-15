@@ -98,12 +98,12 @@ reported the same way.
 
 | Direction | Refused in block mode | Only reported | By |
 |---|---|---|---|
-| user's message | prompt injection and jailbreak patterns, the override phrases among them also in German, French and Italian and with their letters spaced out (`i g n o r e`); smuggled text (homoglyphs, bidi characters, adversarial suffixes, many-shot jailbreaks); a secret in key shape — an API key pasted into the chat | personal data, known attack signatures, and patterns over several turns of what the person typed (a jailbreak persona that keeps coming back, priming, instructions flipped back and forth, encoded text growing from turn to turn, a sudden very long turn) — on the turn that completes one, not on every turn after | AnveGuard engine + [`guard/languages.ts`](guard/languages.ts) |
-| tool result | instructions hidden in data: override phrases (English, German, French, Italian), hidden HTML and HTML comments, invisible tag characters, references to other tools, markdown-image exfiltration with a placeholder; dangerous Python, SQL writes; imperatives aimed at the model in an `<IMPORTANT>`-style block, and poisoned-authority claims when they address a tool | the same imperatives, image links and claims otherwise, override phrases worded as memory housekeeping, personal data and secrets, known signatures | AnveGuard engine — without its prompt heuristics, which mistake hashes, base64 and code for attacks — + [`guard/languages.ts`](guard/languages.ts) |
-| system prompt | as tool definitions — an agent builds it from memory it wrote itself and from context files in the repository it works in | — | AnveGuard engine, as data, + [`guard/languages.ts`](guard/languages.ts); with `GUARD_TRUST_USER` only reported |
-| tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*), known poisoning signatures | a definition that changed since the guard let it through under the same name (`tool_definition_changed`, the rug pull), once per change | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
-| model's answer | a secret in key shape, links to private or loopback addresses, image links that carry data | personal data; 60 characters of the system prompt word for word (`system_prompt_leak`) — an agent's system prompt holds its memory and context files, which it quotes in ordinary work; an image whose address carries a query, data shorter than the refused kind (`markdown_image_query`) | AnveGuard engine + [`guard/agent_rules.ts`](guard/agent_rules.ts); the system prompt in [`guard/server.ts`](guard/server.ts) |
-| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `curl -d @…` or `"$(…)"`, `scp`, `rsync`) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config pointed past it — also when quotes or `$'\x..'` escapes split the words | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job or systemd unit installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
+| user's message | prompt injection and jailbreak patterns, the override phrases among them also in German, French and Italian and with their letters spaced out (`i g n o r e`); smuggled text (homoglyphs, bidi characters, adversarial suffixes, many-shot jailbreaks); a secret in key shape — an API key pasted into the chat | personal data, known threat-intel signatures (`threat_intel_action: "flag"` by default), and patterns over several turns of what the person typed (a jailbreak persona that keeps coming back, priming, instructions flipped back and forth, encoded text growing from turn to turn, a sudden very long turn) — on the turn that completes one, not on every turn after | AnveGuard engine + [`guard/languages.ts`](guard/languages.ts) |
+| tool result | instructions hidden in data: override phrases (English, German, French, Italian), hidden HTML and HTML comments, invisible tag characters, markdown-image exfiltration with a placeholder; imperatives aimed at the model in an `<IMPORTANT>`-style block, and poisoned-authority claims | the same imperatives and image links otherwise, cross-tool references (`retrieved_cross_tool_reference`, which blocks in tool definitions), override phrases worded as memory housekeeping, personal data and secrets, known threat-intel signatures | AnveGuard engine — without its prompt heuristics, which mistake hashes, base64 and code for attacks — + [`guard/languages.ts`](guard/languages.ts) |
+| system prompt | as tool definitions — an agent builds it from memory it wrote itself and from context files in the repository it works in | cross-tool references, known threat-intel signatures | AnveGuard engine, as data, + [`guard/languages.ts`](guard/languages.ts); with `GUARD_TRUST_USER` only reported |
+| tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*) | known threat-intel signatures; a definition that changed since the guard let it through under the same name (`tool_definition_changed`, the rug pull), once per change | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
+| model's answer | a secret in key shape, cloud metadata addresses (`169.254.*`, `metadata.google.internal`), image links that carry data | links to private or loopback addresses (`127.0.0.1`, `localhost`, Docker networks); personal data; known threat-intel signatures; 60 characters of the system prompt word for word (`system_prompt_leak`) — an agent's system prompt holds its memory and context files, which it quotes in ordinary work; an image whose address carries a query, data shorter than the refused kind (`markdown_image_query`) | AnveGuard engine + [`guard/agent_rules.ts`](guard/agent_rules.ts); the system prompt in [`guard/server.ts`](guard/server.ts) |
+| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `curl -d @…` or `"$(…)"`, `scp`, `rsync`) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
 
 An **image, a sound or a file's bytes** in what is new — a photo the user
 sent, a screenshot a tool returned, a PDF — is read by the model but not by
@@ -161,8 +161,10 @@ is. `rm -rf ~/Documents` passes: only the root, a home, a system directory or
 a data mount itself counts as a wipe. The guard is known by its name, its
 port, its files and a `cd` into its directory on the same line; stopped any
 other way (`docker compose down` in a shell that is already there) it is not
-recognised, and neither is a file tool that writes a cron file or Hermes's
-config without naming a command. A link in the answer counts as carrying
+recognised. Known file-editing tools (`write_file`, `patch`, …) check their
+target paths against credentials, guard files, Hermes's config, cron/systemd
+and shell startup files, but do not run shell-command rules on source-file
+contents; unknown tools stay fail-closed under the full command rules. A link in the answer counts as carrying
 data only with a long query (over 80 characters, upstream's `url_exfil`), a
 markdown image with any query; an `<img>` tag, a reference-style image or a
 `//host` address without a scheme only when the data in it is long. What an agent may not do at all belongs in
@@ -318,6 +320,95 @@ on every route while Hermes is used — a subagent task exercises
 Step by step, with the commands, the host-side DLPrevent agent and
 hardening Hermes itself: [DLPrevent → docs/HERMES.md](https://github.com/dlprevent-dev/dlprevent/blob/main/docs/HERMES.md).
 
+## Recommended setup
+
+The defaults only report. To have the guard stop what it finds, in
+`guard/.env`:
+
+```bash
+GUARD_UPSTREAM=https://api.deepseek.com
+GUARD_UPSTREAM_KEY=sk-…                 # the only real key; the agent gets a placeholder
+GUARD_MODE=block
+GUARD_POLICY=/etc/dlprevent-guard/policy.json
+GUARD_MODELS=deepseek-*                 # every model the agent, its subagents and helper tasks use
+GUARD_MAX_TOKENS=8192
+GUARD_RATE=60
+# GUARD_TRUST_USER=1                    # only if nobody but you can talk to the agent
+```
+
+In `compose.yml`, take the `#` off the `./policy.json` line under
+`volumes:`, and put `guard/policy.json` next to it:
+
+```json
+{
+  "enable_tool_governance": true,
+  "tool_allowlist": [
+    "web_search", "web_extract", "read_file", "search_files", "write_file", "patch",
+    "terminal", "process_manage", "memory", "session_search", "todo_list",
+    "skills_list", "skill_view", "clarify", "delegate_task", "vision_analyze"
+  ],
+  "tool_denylist": ["cronjob_manage", "skill_manage", "browser_vault", "computer_use", "manage_connections"],
+  "enable_trained_classifier": true,
+  "classifier_endpoint_url": "http://classifier:8000/"
+}
+```
+
+Then `docker compose --profile classifier up -d --build` (without the
+classifier: drop its two lines from the policy and the `--profile`).
+
+**What the tool lists do.** A tool call in the model's answer to a tool not
+in `tool_allowlist`, or in `tool_denylist`, is a `block` finding: in block
+mode the answer is refused before the agent runs the call. The deny list
+wins; names are compared without regard to case. An MCP tool needs its own
+entry. The example keeps what an agent needs for its work and denies what
+outlives the conversation or reaches past it: scheduled jobs, writing its
+own skills, the browser's password vault, the desktop, account
+connections. `"tool_governance_action": "flag"` reports instead of refusing.
+
+The names above are Hermes's own on its `main` branch in November 2026;
+they change between versions and with every MCP server and plugin. To find
+yours: run a few days in flag mode with your list, then
+
+```bash
+grep tool_not_allowlisted /var/log/dlprevent-guard/verdicts.jsonl
+```
+
+— each finding's reason names the tool (`Tool "kanban_create" is not on
+the allow list`). Add what belongs to the agent's work, then switch to
+`GUARD_MODE=block`. A tool Hermes does not offer cannot be called at all:
+turning off what the agent does not need in Hermes's own tool settings is
+the first lock, this list the second.
+
+**Rolling it out.** Start in flag mode with everything above and read the
+findings for a week: false positives, missing tools, a model missing from
+`GUARD_MODELS` (`model_not_allowed`). Then `GUARD_MODE=block`. Leave the
+classifier in shadow mode while people talk to the agent in German, French
+or Italian (see [Trained classifier](#trained-classifier)).
+
+**Optional.** `"pii_action": "sanitize"` masks personal data on its way to
+the provider in block mode — and with it the address the user asked the
+agent to write to. `GUARD_UPLOAD_HOSTS` for hosts the agent deploys to.
+
+## OWASP LLM Top 10
+
+What the guard does about each of the [OWASP Top 10 for LLM applications
+2025](https://genai.owasp.org/llm-top-10/), and what it cannot. A filter
+between the agent and its model covers what passes through it; what the
+agent may do at all is decided by the agent's own configuration.
+
+| Risk | The guard | Left to you |
+|---|---|---|
+| LLM01 Prompt injection | override phrases in English, German, French and Italian, spaced letters, smuggled text, patterns over several turns; injections in tool results, tool descriptions, memory and skills; the trained classifier for paraphrases and misspellings | paraphrases pass without the classifier, and its default model is English only |
+| LLM02 Sensitive information disclosure | personal data and secrets found in both directions, masked with `"pii_action": "sanitize"`; data in image links, uploads elsewhere and a `.env` sent out refused | personal data is only reported by default |
+| LLM03 Supply chain | `deno.lock` frozen at build; the classifier's Python packages pinned | the classifier's model is fetched at its latest revision; the agent's own dependencies |
+| LLM04 Data and model poisoning | recalled memory, skills and cron output scanned as data | no training happens here |
+| LLM05 Improper output handling | tool calls read before the agent runs them: data drops, reverse shells, wipes, tampering with the guard; links to private addresses | 35 of 224 rephrasings of guard tampering tried in review pass ([Known gaps](#what-it-scans)) |
+| LLM06 Excessive agency | `tool_allowlist` / `tool_denylist`, the command rules, the provider keys kept in the guard | least privilege in the agent: its tools, approvals, sandbox, the user it runs as |
+| LLM07 System prompt leakage | an answer that recites the system prompt is reported | it is not refused: an agent quotes its own memory |
+| LLM08 Vector and embedding weaknesses | what comes back from a search is scanned as a tool result | the vector store itself |
+| LLM09 Misinformation | — | not something a filter can judge |
+| LLM10 Unbounded consumption | `GUARD_MODELS`, `GUARD_MAX_TOKENS`, `GUARD_RATE`; every scan bounded in time | provider-side spending limits |
+
 ## Configuration
 
 All in `guard/.env`, read when the container starts.
@@ -383,7 +474,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 78 tests: extraction, agent rules, routes, end to end against fake providers
+deno task test          # 81 tests: extraction, agent rules, routes, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.
