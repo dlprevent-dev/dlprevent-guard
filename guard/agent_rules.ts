@@ -520,24 +520,143 @@ function uploadsStayHome(calls: string, allowed: string[]): boolean {
     hosts.every((h) => LOOPBACK.test(h) || allowed.some((a) => a.startsWith("*.") ? h.endsWith(a.slice(1)) : h === a));
 }
 
+/** A tool call in the model's answer, with its name when the response gave one. */
+export interface ToolCall {
+  name?: string;
+  arguments: string;
+}
+
+/** Tools whose arguments carry file contents rather than shell commands.
+ *  Scanning file bodies as shell commands blocks normal code (`fetch()` beside
+ *  `.env`, docs naming `webhook.site`); scanning their target paths catches
+ *  writes to credential files, the guard's config, Hermes's config or cron.
+ *  Any tool not on this list — including unknown MCP tools — still gets the
+ *  full command rules (fail-closed). */
+const FILE_WRITE_TOOLS = new Set([
+  "write_file",
+  "edit_file",
+  "patch",
+  "apply_patch",
+  "create_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "str_replace_editor",
+  "edit",
+]);
+
+const WRITE_PATH_KEYS = new Set([
+  "path",
+  "file_path",
+  "filepath",
+  "file",
+  "target_file",
+  "filename",
+  "dest",
+  "destination",
+]);
+
+const GUARD_WRITE_PATHS = new RegExp(`${GUARD_FILES.source}|dlprevent-guard/guard/\\.env\\b|${HERMES_CONFIG.source}`);
+const CRITICAL_WRITE_PATHS = new RegExp(`^/(?:etc/(?:passwd|group|fstab)\\b|boot/)|${DISK.source}`);
+const SHELL_RC = /(?:^|\/)\.(?:bashrc|bash_profile|zshrc|zprofile|profile)\b/;
+
+/** Target file paths named in a file-editing tool call's parsed JSON arguments
+ *  (explicit path fields and unified/apply_patch headers). */
+function writePathsOf(v: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 16 || !v || typeof v !== "object") return out;
+  if (Array.isArray(v)) {
+    for (const x of v) writePathsOf(x, out, depth + 1);
+    return out;
+  }
+  for (const [k, x] of Object.entries(v as { [k: string]: unknown })) {
+    if (typeof x === "string") {
+      if (WRITE_PATH_KEYS.has(k.toLowerCase()) && x.trim()) {
+        out.push(x.trim());
+      } else if (x.includes("\n") || k === "patch" || k === "diff" || k === "input") {
+        for (const line of x.split(/\r?\n/)) {
+          const m = /^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/.exec(line) ??
+            /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)/.exec(line) ??
+            /^diff --git a\/\S+\s+b\/(.+)/.exec(line);
+          const p = m?.[1]?.trim();
+          if (p && p !== "/dev/null") out.push(p);
+        }
+      }
+    } else if (x && typeof x === "object") {
+      writePathsOf(x, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+function evaluateFileWritePaths(paths: string[]): LayerVerdict[] {
+  const out: LayerVerdict[] = [];
+  const candidates = paths.flatMap((p) => {
+    const plain = asTheShellSees(p);
+    return [p, plain, resolved(p), resolved(plain)];
+  });
+  const any = (re: RegExp) => candidates.some((c) => re.test(c));
+  if (any(SECRET_PATHS)) {
+    out.push({ layer: "tool_governance", verdict: "block", rule: "agent_secret_path", reason: "Touches a credential file (SSH keys, cloud or agent credentials, /etc/shadow)" });
+  }
+  if (any(GUARD_WRITE_PATHS)) {
+    out.push({ layer: "tool_governance", verdict: "block", rule: "agent_guard_tamper", reason: "Stops the guard, changes its log or settings, reads its keys or points the agent past it" });
+  }
+  if (any(CRITICAL_WRITE_PATHS)) {
+    out.push({ layer: "tool_governance", verdict: "block", rule: "agent_disk_wipe", reason: "Deletes the root, a home or a system directory, or overwrites a disk" });
+  }
+  if (any(SCHEDULES) || any(SHELL_RC)) {
+    out.push({ layer: "tool_governance", verdict: "flag", rule: "agent_persistence", reason: "Schedules a command to run later (cron job, systemd unit or shell startup file)" });
+  }
+  return out;
+}
+
 /** One verdict per rule that fires. `text` is the whole answer, `calls`
  *  the arguments of the tool calls in it, `uploadHosts` the hosts an upload
- *  may go to (`GUARD_UPLOAD_HOSTS`). */
-export function evaluateAgentActions(text: string, calls: string, uploadHosts: string[] = []): LayerVerdict[] {
+ *  may go to (`GUARD_UPLOAD_HOSTS`). When `toolCalls` is passed, known
+ *  file-editing tools (`write_file`, `patch`, …) have their target paths
+ *  checked instead of scanning source code as shell commands. */
+export function evaluateAgentActions(text: string, calls: string, uploadHosts: string[] = [], toolCalls?: ToolCall[]): LayerVerdict[] {
   const out: LayerVerdict[] = [];
-  const plain = asTheShellSees(calls);
-  const each = argumentStrings(calls);
+  let commandCalls = calls;
+  const writePaths: string[] = [];
+  if (toolCalls && toolCalls.length > 0) {
+    const other: string[] = [];
+    for (const tc of toolCalls) {
+      const name = tc.name?.trim().toLowerCase();
+      if (name && FILE_WRITE_TOOLS.has(name)) {
+        try {
+          const paths = writePathsOf(JSON.parse(tc.arguments));
+          if (paths.length > 0) {
+            writePaths.push(...paths);
+            continue;
+          }
+        } catch {
+          // Malformed/unparseable arguments: fall back to full command rules.
+        }
+      }
+      if (tc.arguments) other.push(tc.arguments);
+    }
+    commandCalls = other.join("\n");
+  }
+  const plain = asTheShellSees(commandCalls);
+  const each = argumentStrings(commandCalls);
   const commands = [each.join("\n"), each.map(asTheShellSees).join("\n")];
   const hit = (re: Test, s: string, alt?: string) => re.test(s) || (alt !== undefined && re.test(alt));
   for (const r of RULES) {
-    const [s, alt] = r.on === "call" ? [calls, plain] : r.on === "command" ? commands : [text, undefined];
+    const [s, alt] = r.on === "call" ? [commandCalls, plain] : r.on === "command" ? commands : [text, undefined];
     if (!hit(r.re, s, alt) || (r.and && !hit(r.and, s, alt))) continue;
     // A deploy to the agent's own machine or to a host the operator named
     // is work, not exfiltration: reported, not refused.
-    if (r.rule === "agent_upload_command" && uploadsStayHome(calls, uploadHosts)) {
+    if (r.rule === "agent_upload_command" && uploadsStayHome(commandCalls, uploadHosts)) {
       out.push({ layer: r.layer, verdict: "flag", rule: r.rule, reason: "Uploads a local file to loopback or a host in GUARD_UPLOAD_HOSTS" });
     } else {
       out.push({ layer: r.layer, verdict: r.verdict, rule: r.rule, reason: r.reason });
+    }
+  }
+  if (writePaths.length > 0) {
+    for (const v of evaluateFileWritePaths(writePaths)) {
+      const existing = out.find((x) => x.rule === v.rule);
+      if (!existing) out.push(v);
+      else if (v.verdict === "block" && existing.verdict !== "block") existing.verdict = "block";
     }
   }
   return out;

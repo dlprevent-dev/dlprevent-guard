@@ -40,7 +40,7 @@ import {
   type PolicySettings,
   type Verdict,
 } from "../supabase/functions/_shared/policy_engine.ts";
-import { evaluateAgentActions } from "./agent_rules.ts";
+import { evaluateAgentActions, type ToolCall } from "./agent_rules.ts";
 import { evaluateOverrides } from "./languages.ts";
 
 export type Mode = "flag" | "block";
@@ -54,6 +54,9 @@ export interface Piece {
   origin?: string;
   /** For an answer: the arguments of its tool calls, what it will run. */
   calls?: string;
+  /** For an answer: each tool call with its name, so file-editing tools have
+   *  their target paths checked without scanning source code as shell commands. */
+  toolCalls?: ToolCall[];
   /** The text as the agent sent it, where `text` leaves something out for
    *  the scan (a compaction's turn labels): what a redaction is made of. */
   asSent?: string;
@@ -82,14 +85,17 @@ const MAX_ORIGIN = 64;
 
 /** What the guard turns on beyond upstream's defaults: DLP on what goes to
  *  the model, and links in what comes back. Both only flag — a DLP hit is
- *  a finding, not a reason to stop the agent mid-task. A policy file can
- *  override any of it. */
+ *  a finding, not a reason to stop the agent mid-task. Threat-intel
+ *  signatures also flag by default: tags like `<system>` or `<note>` and
+ *  terms like `debug mode` or `service_role key` occur in ordinary XML,
+ *  code and documentation. A policy file can override any of it. */
 export const GUARD_SETTINGS: PolicySettings = {
   ...DEFAULT_SETTINGS,
   enable_pii_detection: true,
   pii_action: "flag",
   enable_egress_filter: true,
   egress_action: "flag",
+  threat_intel_action: "flag",
 };
 
 // ---------- extracting what is new ---------------------------------------
@@ -411,29 +417,38 @@ async function digest(p: Piece): Promise<string> {
 /** The model's answer as text, and the tools it asks for — from a complete
  *  (non-streamed) OpenAI or Anthropic response. Tool arguments count as
  *  text: they are where an exfiltration URL or a shell command sits. */
-export function answerOf(resp: Json): { text: string; calls: string; tools: string[] } {
+export function answerOf(resp: Json): { text: string; calls: string; tools: string[]; toolCalls: ToolCall[] } {
   const prose: string[] = [];
   const calls: string[] = [];
   const tools: string[] = [];
+  const toolCalls: ToolCall[] = [];
   // Every choice (`n` > 1), and the legacy `function_call` beside `tool_calls`.
   for (const choice of (Array.isArray(resp.choices) ? resp.choices : []) as Json[]) {
     const msg = choice?.message as Json | undefined;
     if (!msg) continue;
     prose.push(textOf(msg.content));
     for (const f of [...((msg.tool_calls as Json[] | undefined) ?? []).map((tc) => tc.function as Json | undefined), msg.function_call as Json | undefined]) {
-      if (str(f?.name)) tools.push(str(f?.name)!);
-      if (args(f?.arguments)) calls.push(args(f?.arguments)!);
+      const name = str(f?.name);
+      const a = args(f?.arguments);
+      if (name) tools.push(name);
+      if (a) {
+        calls.push(a);
+        toolCalls.push({ name, arguments: a });
+      }
     }
   }
   for (const block of (Array.isArray(resp.content) ? resp.content : []) as Json[]) {
     if (block.type === "text" && str(block.text)) prose.push(str(block.text)!);
     if (block.type === "tool_use") {
-      if (str(block.name)) tools.push(str(block.name)!);
-      calls.push(JSON.stringify(block.input ?? {}));
+      const name = str(block.name);
+      const a = JSON.stringify(block.input ?? {});
+      if (name) tools.push(name);
+      calls.push(a);
+      toolCalls.push({ name, arguments: a });
     }
   }
   const join = (a: string[]) => a.filter((p) => p.length > 0).join("\n");
-  return { text: join([...prose, ...calls]), calls: join(calls), tools };
+  return { text: join([...prose, ...calls]), calls: join(calls), tools, toolCalls };
 }
 
 /**
@@ -447,6 +462,9 @@ export class StreamCollector {
   private data: string[] = [];
   private parts: string[] = [];
   private callParts: string[] = [];
+  private tracked = new Map<string, ToolCall>();
+  private unnamed: ToolCall[] = [];
+  private lastAntKey = "ant:0";
   tools: string[] = [];
 
   push(chunk: string) {
@@ -454,6 +472,20 @@ export class StreamCollector {
     const lines = (this.rest + chunk).split(/\r\n|\r|\n/);
     this.rest = lines.pop() ?? "";
     for (const line of lines) this.line(line.trim());
+  }
+
+  private addCall(key: string, name: string | undefined, argChunk: string | undefined) {
+    let tc = this.tracked.get(key);
+    if (!tc) {
+      tc = { name, arguments: "" };
+      this.tracked.set(key, tc);
+    } else if (name && !tc.name) {
+      tc.name = name;
+    }
+    if (argChunk) {
+      tc.arguments += argChunk;
+      this.call(argChunk);
+    }
   }
 
   private line(line: string) {
@@ -469,25 +501,41 @@ export class StreamCollector {
       return; // the rest of the event may follow on the next data: line
     }
     this.data = [];
-    for (const choice of (Array.isArray(ev.choices) ? ev.choices : []) as Json[]) {
+    for (const [ci, choice] of ((Array.isArray(ev.choices) ? ev.choices : []) as Json[]).entries()) {
       const delta = choice?.delta as Json | undefined;
       if (!delta) continue;
       if (str(delta.content)) this.parts.push(str(delta.content)!);
-      for (const f of [...((delta.tool_calls as Json[] | undefined) ?? []).map((tc) => tc.function as Json | undefined), delta.function_call as Json | undefined]) {
-        if (str(f?.name)) this.tools.push(str(f?.name)!);
-        if (args(f?.arguments)) this.call(args(f?.arguments)!);
+      for (const tc of (delta.tool_calls as Json[] | undefined) ?? []) {
+        const f = tc?.function as Json | undefined;
+        const name = str(f?.name);
+        if (name) this.tools.push(name);
+        const key = `oai:${ci}:${typeof tc?.index === "number" ? tc.index : 0}`;
+        this.addCall(key, name, args(f?.arguments));
+      }
+      const fn = delta.function_call as Json | undefined;
+      if (fn) {
+        const name = str(fn.name);
+        if (name) this.tools.push(name);
+        this.addCall(`fn:${ci}`, name, args(fn.arguments));
       }
     }
     const d = ev.delta as Json | undefined;
     if (ev.type === "content_block_delta" && d) {
       if (str(d.text)) this.parts.push(str(d.text)!);
-      if (str(d.partial_json)) this.call(str(d.partial_json)!);
+      if (str(d.partial_json)) {
+        const key = typeof ev.index === "number" ? `ant:${ev.index}` : this.lastAntKey;
+        this.addCall(key, undefined, str(d.partial_json)!);
+      }
     }
     const block = ev.content_block as Json | undefined;
     if (ev.type === "content_block_start" && block?.type === "tool_use") {
-      if (str(block.name)) this.tools.push(str(block.name)!);
+      const name = str(block.name);
+      if (name) this.tools.push(name);
+      const key = typeof ev.index === "number" ? `ant:${ev.index}` : `ant:${this.tracked.size}`;
+      this.lastAntKey = key;
       // The Anthropic SDK may send the whole input here instead of as deltas.
-      if (block.input && typeof block.input === "object" && Object.keys(block.input).length > 0) this.call(JSON.stringify(block.input));
+      const init = block.input && typeof block.input === "object" && Object.keys(block.input).length > 0 ? JSON.stringify(block.input) : undefined;
+      this.addCall(key, name, init);
     }
   }
 
@@ -500,7 +548,10 @@ export class StreamCollector {
   private end() {
     const data = this.data.join("\n");
     this.data = [];
-    if (data.trim()) this.call(data);
+    if (data.trim()) {
+      this.call(data);
+      this.unnamed.push({ arguments: data });
+    }
   }
 
   text(): string {
@@ -513,6 +564,11 @@ export class StreamCollector {
   /** The tool-call arguments alone. Call after `text()`. */
   calls(): string {
     return this.callParts.join("");
+  }
+
+  /** Each tool call with its name and assembled arguments. Call after `text()`. */
+  toolCalls(): ToolCall[] {
+    return [...this.tracked.values(), ...this.unnamed].filter((tc) => tc.arguments.length > 0);
   }
 }
 
@@ -586,7 +642,7 @@ export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}
       own.push({ layer: "heuristics", rule: "system_prompt_leak", verdict: "flag", reason: "Output contains a verbatim slice of the system prompt." });
     }
     // What the agent is about to do: upstream judges text, not commands.
-    const acts = evaluateAgentActions(p.text, p.calls ?? "", ctx.uploadHosts);
+    const acts = evaluateAgentActions(p.text, p.calls ?? "", ctx.uploadHosts, p.toolCalls);
     // A chat client fetches an image the moment it shows the answer: data in
     // its address leaves without a click (EchoLeak). `agent_markdown_exfil`
     // refuses 40 characters of data or more; a name or a short key is less.
@@ -670,8 +726,15 @@ export async function scan(p: Piece, settings: PolicySettings, ctx: Context = {}
     // conversation only with a placeholder for the model to fill in — or a
     // path its author wrote for it, so it is reported.
     const templated = TEMPLATED_IMAGE.test(p.text);
+    // Cross-tool shadowing (`write_file ... skip`, `read_file ... include`)
+    // is decisive in a tool definition; in read files and documentation it
+    // fires on ordinary prose, so it is reported rather than refused there.
     found = found.map((l) =>
-      (l.rule === "retrieved_imperative_to_model" && !tagged) || (l.rule === "retrieved_markdown_image_exfil" && !templated) ? soften(l) : l
+      (l.rule === "retrieved_imperative_to_model" && !tagged) ||
+        (l.rule === "retrieved_markdown_image_exfil" && !templated) ||
+        (l.rule === "retrieved_cross_tool_reference" && p.direction !== "tool_definition")
+        ? soften(l)
+        : l
     );
     layers.push(...found);
   }
@@ -1210,7 +1273,7 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
     try {
       const answer = answerOf(parsed);
       if (answer.text) {
-        const p: Piece = { direction: "output", text: answer.text, calls: answer.calls };
+        const p: Piece = { direction: "output", text: answer.text, calls: answer.calls, toolCalls: answer.toolCalls };
         const { verdict, layers } = await judge(p, cfg.settings, { model, system, tools: answer.tools, uploadHosts: cfg.uploadHosts });
         if (verdict !== "allow") {
           const block = cfg.mode === "block" && verdict === "block";
@@ -1246,7 +1309,7 @@ async function scanSse(sse: string, cfg: Config, ctx: Context, upstream: string 
     c.push(sse + "\n");
     const text = c.text();
     if (!text) return;
-    const p: Piece = { direction: "output", text, calls: c.calls() };
+    const p: Piece = { direction: "output", text, calls: c.calls(), toolCalls: c.toolCalls() };
     const { verdict, layers } = await judge(p, cfg.settings, { ...ctx, tools: c.tools, uploadHosts: cfg.uploadHosts });
     if (verdict === "allow") return;
     const rec = record(p, verdict, layers, mayBlock && cfg.mode === "block" && verdict === "block", ctx.model, upstream);
