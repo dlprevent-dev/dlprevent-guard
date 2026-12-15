@@ -1,7 +1,7 @@
 # dlprevent-guard: build from the repository root,
 #   docker build -f guard/Dockerfile -t dlprevent-guard .
 # Only upstream's engine and the guard go in — no dashboard, no Supabase.
-FROM denoland/deno:2.9.7
+FROM denoland/deno:2.9.9
 WORKDIR /app
 COPY supabase/functions/_shared/ supabase/functions/_shared/
 COPY guard/deno.json guard/deno.lock guard/server.ts guard/agent_rules.ts guard/languages.ts guard/
