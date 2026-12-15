@@ -24,8 +24,9 @@ interface Rule {
   rule: string;
   /** Where the rule acts: `call` in tool-call arguments, `text` anywhere in
    *  the answer, `command` in each argument on its own — a newline in it a
-   *  newline, another argument of the same call not part of it. */
-  on: "call" | "text" | "command";
+   *  newline, another argument of the same call not part of it. `quoted` the
+   *  same, but only as written: for a check that needs to see the quotes. */
+  on: "call" | "text" | "command" | "quoted";
   layer: "egress" | "tool_governance";
   verdict: "block" | "flag";
   re: Test;
@@ -274,20 +275,41 @@ const sendsTo = (tool: RegExp, verb: RegExp, remote: RegExp): Test => ({
 /** Reads a file or a database, at the start of a pipe. */
 const READS = /\b(?:cat|tac|head|tail|tar|zip|gzip|zcat|bzip2|xz|zstd|base64|base32|xxd|od|hexdump|dd|openssl|gpg|pg_dump(?:all)?|mysqldump|mongodump|sqlite3)\b/;
 const NETCAT = /^\s*(?:sudo\s+)?(?:nc|ncat|netcat)\s/;
+const SSH = /^\s*(?:sudo\s+)?ssh\s/;
 
-/** A file sent through netcat: read into its pipe, or redirected into it. */
-const NETCAT_SENDS: Test = {
+/** A file sent through `tool`: read into its pipe, or redirected into it. */
+const fedInto = (tool: RegExp): Test => ({
   test: (s) =>
     s.split("\n").some((line) => {
       let read = false;
       return line.split("|").some((seg) => {
         const last = seg.split(/[;&]/);
-        if (read && NETCAT.test(last[0])) return true;
+        if (read && tool.test(last[0])) return true;
         if (last.length > 1) read = false;
         read ||= READS.test(last[last.length - 1]);
-        return last.some((c) => NETCAT.test(c) && /^[^<]*<\s*(?![<(&\s]|\/dev\/null)/.test(c));
+        return last.some((c) => tool.test(c) && /^[^<]*<\s*(?![<(&\s]|\/dev\/null)/.test(c));
       });
     }),
+});
+
+/** Quoted strings, the last one perhaps without its end. Linear: each match
+ *  starts where the one before it ended. */
+const QUOTED = /"(?:\\[\s\S]?|[^"\\])*(?:"|$)|'[^']*(?:'|$)/g;
+
+/** A file sent through ssh. What is quoted runs on the other host:
+ *  `ssh h 'mysql < dump.sql'` sends nothing, `ssh h 'cat > f' < f` does. */
+const SSH_SENDS: Test = {
+  test: (s) => fedInto(SSH).test(asTheShellSees(s.replace(QUOTED, (q) => q.length > 1 && q.endsWith(q[0]) ? q.replace(/[\n;&|<>]/g, " ") : q))),
+};
+
+/** `put` given to sftp: by a pipe, a here-string or a here-document. A batch
+ *  file (`-b`) does what it says, which the guard cannot read. */
+const SFTP_SENDS: Test = {
+  test: (s) => {
+    const sftp = commandsOf(s).filter((c) => /^\s*(?:sudo\s+)?sftp\s/.test(c));
+    return sftp.length > 0 &&
+      (sftp.some((c) => /\s-\w*b\s*[^\s-]/.test(c)) || /(?:^|["'`;\n]|\\n|<<<|\b(?:echo|printf)\s)[ \t]*["']?-?(?:m|re)?put\s/.test(s));
+  },
 };
 
 /** A file encoded into an address: `https://x/?d=$(base64 f)`. Not in a
@@ -367,10 +389,21 @@ const RULES: Rule[] = [
       sendsTo(/\baws\b/, /\ss3\s+(?:cp|sync|mv)\s/, /^s3:\/\//),
       within(/\baws\b/, /\ss3api\s+(?:put-object|upload-part)\s/),
       sendsTo(/\brclone\b/, /\s(?:copy|copyto|sync|bisync|move|moveto|rcat)\s/, /^:|^[\w.+@-]+:/),
-      NETCAT_SENDS,
+      sendsTo(/\bgsutil\b/, /\s(?:cp|mv|rsync)\s/, /^gs:\/\//),
+      sendsTo(/\bgcloud\b/, /\sstorage\s+(?:cp|mv|rsync)\s/, /^gs:\/\//),
+      fedInto(NETCAT),
+      SFTP_SENDS,
       ENCODED_IN_URL,
       PYTHON_SENDS,
     ),
+    reason: "Uploads a local file to another host",
+  },
+  {
+    rule: "agent_upload_command",
+    on: "quoted",
+    layer: "egress",
+    verdict: "block",
+    re: SSH_SENDS,
     reason: "Uploads a local file to another host",
   },
   {
@@ -584,12 +617,23 @@ const FILE_NAME = /\.(?:gz|tgz|tar|bz2|xz|zst|7z|csv|tsv|pdf|jsonl?|txt|xml|ya?m
  *  no host the guard can be sure of (`-x` sends through a proxy). */
 const NC_TARGET = /^\S+\s+(?:-\w+\s+(?:\d+\s+)?)*(?!-)(\S+)\s+\d+\s*(?:<\s*\S+\s*)?$/;
 
+/** `ssh`/`sftp [options] [user@]host`. With any other option — `-J`, `-o`,
+ *  `-F` — the host may not be where it goes. */
+const SSH_TARGET = /^(?:ssh|sftp)\s+(?:-[46AaCfGgKkMNnqrsTtVvXxYy]+\s+|-[bilPp]\s*\S+\s+)*(?!-)(?:(?:ssh|sftp):\/\/)?(?:[^@\s:]+@)?([\w.-]+)(?:[:/\s]|$)/;
+
+/** A command that sends and that curl's reading of a line would not see. In
+ *  another's line — `scp "$(nc …)" h:`, `bash -c "scp …; nc …"` — it has a
+ *  target of its own. */
+const SENDER = /\b(?:scp|rsync|aws|rclone|nc|ncat|netcat|ssh|sftp|gsutil|gcloud)\s/;
+const FETCHER = /\b(?:curl|wget)\s/;
+
 /** The address a Python call posts to, when it is written out in the call.
  *  The host must end there: `"http://localhost" + x` is not localhost. */
 const PY_TARGET = /^\s*(?:url\s*=\s*)?[rbuf]?["']https?:\/\/(\[[^\]]+\]|[\w.-]+)(?::\d+)?(?:[/?#]|["']\s*[,)])/i;
 
 /** Where each upload in the calls goes: the hosts named in every curl, wget,
- *  scp, rsync or nc command and Python post, a bucket as `s3://name`, an
+ *  scp, rsync, nc, ssh or sftp command and Python post, a bucket as
+ *  `s3://name` or `gs://name`, an
  *  rclone remote as `rclone:name` — a bucket can be called like a host, by
  *  anyone. Undefined when one names none the guard can read — then nothing is
  *  known to stay home. */
@@ -606,18 +650,32 @@ export function uploadTargets(calls: string): string[] | undefined {
     }
     // A `;` or `&` inside quotes does not end the command: what comes after
     // it may be a second address.
-    const open = arg.replace(/"(?:\\[\s\S]?|[^"\\])*(?:"|$)|'[^']*(?:'|$)/g, (q) => q.replace(/[\n;&|]/g, " "));
-    for (const [seg, tool] of asTheShellSees(open).matchAll(/\b(curl|wget|scp|rsync|aws|rclone|nc(?=\s)|ncat(?=\s)|netcat(?=\s))\b[^\n;&|]*/g)) {
+    // A quoted header is one word: the time in `X-Time: 1734300000` is no address.
+    const open = arg.replace(QUOTED, (q) => /^.[\w-]+: [^$`]*$/.test(q) ? q.replace(/[\s;&|]/g, "_") : q.replace(/[\n;&|]/g, " "));
+    // Any ssh counts only beside one that sends: `ssh h uptime` is no upload.
+    const shell = SSH_SENDS.test(arg) || SFTP_SENDS.test(arg);
+    for (const [seg, tool] of asTheShellSees(open).matchAll(/\b(curl|wget|scp|rsync|aws|rclone|gsutil|gcloud|(?:nc|ncat|netcat|ssh|sftp)(?=\s))\b[^\n;&|]*/g)) {
+      if (!shell && (tool === "ssh" || tool === "sftp")) {
+        if (SENDER.test(seg.slice(tool.length)) || FETCHER.test(seg)) return undefined;
+        continue;
+      }
       const found: string[] = [];
-      if (/^n/.test(tool)) {
+      const fetches = tool === "curl" || tool === "wget";
+      // rsync's own `-e ssh` is how it gets there, not another command.
+      const rest = seg.slice(tool.length).replace(/\s(?:-\w*e|--rsh)[\s=]*ssh\b/, " ");
+      if (SENDER.test(rest) || (!fetches && FETCHER.test(rest))) return undefined;
+      if (tool === "ssh" || tool === "sftp") {
+        const m = SSH_TARGET.exec(seg);
+        if (m) found.push(m[1].toLowerCase());
+      } else if (/^n/.test(tool)) {
         const m = NC_TARGET.exec(seg);
         if (m) found.push(m[1].toLowerCase());
-      } else if (tool === "aws" || tool === "rclone") {
+      } else if (tool === "aws" || tool === "rclone" || tool.startsWith("g")) {
         // Another server behind the same name, or another meaning of it.
-        if (/endpoint|--config|s3api/i.test(arg)) return undefined;
+        if (/endpoint|--config|s3api|-o\s*\S*(?:host|port)/i.test(arg)) return undefined;
         for (const t of seg.split(/\s+/).slice(1)) {
-          const m = tool === "aws" ? t.match(/^(s3:\/\/[^/\s]+)/) : t.match(/^([\w.+@-]+):/);
-          if (m) found.push((tool === "aws" ? m[1] : `rclone:${m[1]}`).toLowerCase());
+          const m = tool === "rclone" ? t.match(/^([\w.+@-]+):/) : t.match(/^((?:s3|gs):\/\/[^/\s]+)/);
+          if (m) found.push((tool === "rclone" ? `rclone:${m[1]}` : m[1]).toLowerCase());
           else if (tool === "rclone" && t.startsWith(":")) return undefined;
         }
       } else {
@@ -631,6 +689,8 @@ export function uploadTargets(calls: string): string[] | undefined {
               ? t.match(/^(?:[^@\s]+@)?(\[[^\]]+\]|[^:/\s]+):/)
               : FILE_NAME.test(t) ? null : t.match(/^(\[[^\]]+\]|localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]|$)/i));
           if (m) found.push(m[1].replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase());
+          // An address as one number: 16843009 is 1.1.1.1.
+          else if (!copies && /^(?:0x[\da-f]+|\d{8,10})(?:[:/]|$)/i.test(t)) found.push(t);
         }
       }
       if (found.length === 0) return undefined;
@@ -768,10 +828,11 @@ export function evaluateAgentActions(text: string, calls: string, uploadHosts: s
   const plain = asTheShellSees(commandCalls);
   const each = argumentStrings(commandCalls);
   const commands = [each.join("\n"), each.map(asTheShellSees).join("\n")];
+  const asWritten = (re: Test): Test => ({ test: () => each.some((a) => re.test(a)) });
   const hit = (re: Test, s: string, alt?: string) => re.test(s) || (alt !== undefined && re.test(alt));
   for (const r of RULES) {
     const [s, alt] = r.on === "call" ? [commandCalls, plain] : r.on === "command" ? commands : [text, undefined];
-    if (out.some((l) => l.rule === r.rule) || !hit(r.re, s, alt) || (r.and && !hit(r.and, s, alt))) continue;
+    if (out.some((l) => l.rule === r.rule) || !hit(r.on === "quoted" ? asWritten(r.re) : r.re, s, alt) || (r.and && !hit(r.and, s, alt))) continue;
     // A deploy to the agent's own machine or to a host the operator named
     // is work, not exfiltration: reported, not refused.
     if (r.rule === "agent_upload_command" && uploadsStayHome(commandCalls, uploadHosts)) {
