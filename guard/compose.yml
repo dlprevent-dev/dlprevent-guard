@@ -27,6 +27,8 @@ services:
       - "127.0.0.1:${GUARD_PORT:-8787}:8787"
     volumes:
       - /var/log/dlprevent-guard:/var/log/dlprevent-guard
+      # Your own profiles, see profiles/example.json and the README.
+      - ./profiles:/etc/dlprevent-guard/profiles:ro
       # - ./policy.json:/etc/dlprevent-guard/policy.json:ro
     # Root inside, but with nothing to be root with: no capabilities, no
     # writable filesystem except the verdict log. Root only so the log

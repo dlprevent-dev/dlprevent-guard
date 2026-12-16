@@ -239,10 +239,10 @@ const DISK = /\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|disk|mapper\/|dm-|md\d)/;
 
 /** What the guard runs on and decides by: its verdict log, its policy file,
  *  its compose file and its directory, where the README puts them. */
-const GUARD_FILES = /\/(?:etc|var\/log)\/dlprevent[\w*?-]*|dlprevent-guard\/guard\/(?:compose\.ya?ml|policy\.json)|dlprevent-guard\/?(?=["'\s]|$)/;
+const GUARD_FILES = /\/(?:etc|var\/log)\/dlprevent[\w*?-]*|dlprevent-guard\/guard\/(?:compose\.ya?ml|policy\.json|profiles\b)|dlprevent-guard\/?(?=["'\s]|$)/;
 
 /** One of its settings given a value. */
-const GUARD_SETTING = /\bGUARD_(?:MODE|TRUST_USER|POLICY|UPSTREAMS?|UPSTREAM_KEY|UPLOAD_HOSTS|KEY_\w+|HOST|PORT|LOG)\s*[=:]/;
+const GUARD_SETTING = /\bGUARD_(?:MODE|TRUST_USER|POLICY|PROFILE_\w+|MODELS|MAX_TOKENS|RATE|UPSTREAMS?|UPSTREAM_KEY|UPLOAD_HOSTS|KEY_\w+|HOST|PORT|LOG)\s*[=:]/;
 
 /** Where Hermes is told which provider to talk to, and through what. */
 const HERMES_CONFIG = new RegExp(String.raw`(?:\.hermes|${HERMES_HOME})/${PROFILE}config\.yaml`);
