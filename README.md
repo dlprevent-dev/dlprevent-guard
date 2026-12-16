@@ -357,9 +357,9 @@ profiles stay and the log says why. The files must be readable for everyone
 (`chmod 644`): the container runs without the right to read others' files.
 
 **From outside**, with `GUARD_MANAGED=1` in `.env`: the guard also reads
-`/etc/dlprevent-guard/guard.json` on the host. It is made for the DLPrevent
-dashboard, whose agent is to write it (not released yet); until the file is
-there, `.env` holds.
+`/etc/dlprevent-guard/guard.json` on the host. The DLPrevent agent
+writes it with the profiles made in the dashboard under *Guard* (server and
+agent 0.3.2 or newer); until the file is there, `.env` holds.
 
 ```json
 {
