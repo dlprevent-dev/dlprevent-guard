@@ -348,11 +348,38 @@ denies cannot be allowed again by one that extends it. Since lists add up, an
 allow list gets only longer: to allow less than `operator`, extend `assistant`
 or `research`, or nothing.
 
-After a change: `docker compose up -d --force-recreate guard`. The startup log
-names the profile and mode of each route. A profile that does not exist, a
-route that does not, a misspelt key or a value of the wrong kind stops the
-guard from starting and says which. The files must be readable for everyone
+A changed file is in force within ten seconds, without a restart; a change in
+`.env` or the policy file needs `docker compose up -d --force-recreate guard`.
+The startup log names the profile and mode of each route. A profile that does
+not exist, a route that does not, a misspelt key or a value of the wrong kind
+stops the guard from starting and says which; while it runs, the last good
+profiles stay and the log says why. The files must be readable for everyone
 (`chmod 644`): the container runs without the right to read others' files.
+
+**From outside**, with `GUARD_MANAGED=1` in `.env`: the guard also reads
+`/etc/dlprevent-guard/guard.json` on the host. It is made for the DLPrevent
+dashboard, whose agent is to write it (not released yet); until the file is
+there, `.env` holds.
+
+```json
+{
+  "version": 7,
+  "default": "assistant",
+  "routes": { "home": "lab" },
+  "profiles": { "lab": { "extends": "operator", "mode": "block" } }
+}
+```
+
+What it says about a route goes before `.env`, its profile before a file of the
+same name. It cannot touch providers, keys, tokens, where the classifier is, or
+what the policy file's `tool_denylist` denies — but it can set `mode`, so
+whoever may write it can turn blocking off. Write it under another name and
+rename it: a half-written one is refused until the next look. Once read, it
+must stay: deleted, its last version holds until the guard restarts.
+
+Every ten seconds the guard writes `/var/log/dlprevent-guard/status.json`: the
+profile and mode of each route, the `version` in force, and in `error` why a
+newer one is not. An `at` older than a minute means the guard is not running.
 
 Start in flag mode: give the routes their profiles, read the findings for a
 few days (`tool_not_allowlisted` names each missing tool), then set
@@ -364,7 +391,7 @@ What to know:
   that can change its own `base_url` can pick a laxer one. Give each route
   [a token](#a-token-per-agent), and an agent has its own profile or none.
 - **Each profile remembers and counts for itself**: what it has scanned, and
-  its `rate`. Routes with the same profile share both, and `GUARD_RATE` holds
+  its `rate`. A changed profile starts over. Routes with the same profile share both, and `GUARD_RATE` holds
   for each profile by itself.
 - **`execute_code` is a way around the lists** ([why](#recommended-setup)).
   That is why only `operator` has it, and why its deny list is not a hard lock.
@@ -646,7 +673,7 @@ agent may do at all is decided by the agent's own configuration.
 
 ## Configuration
 
-All in `guard/.env`, read when the container starts.
+All in `guard/.env`, read when the container starts (profile files: [while it runs](#profiles)).
 
 | Variable | Default | |
 |---|---|---|
@@ -660,6 +687,7 @@ All in `guard/.env`, read when the container starts.
 | `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed; `*` in a name stands for any characters, and calls through Hermes's `tool_call` count as the tool inside ([What the tool lists do](#recommended-setup)). `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
 | `GUARD_TOKEN_<NAME>` | — | What the agent must send as its API key to use route `<name>`, at least 20 characters; needs `GUARD_KEY_<NAME>`. `GUARD_UPSTREAM_TOKEN` for the default provider. See [A token per agent](#a-token-per-agent). |
 | `GUARD_PROFILE_<NAME>` | — | The [profile](#profiles) of route `<name>` (upper case, `-` as `_`): `research`, `assistant`, `operator`, or a file in `guard/profiles/`. `GUARD_PROFILE_DEFAULT`: for every route without one, `/v1/…` too. |
+| `GUARD_MANAGED` | off | `1`: also take [profiles](#profiles) from `/etc/dlprevent-guard/guard.json` on the host, ahead of `GUARD_PROFILE_…`. |
 | `GUARD_MODELS` | — | The models the agent may ask for, comma-separated; `deepseek-*` for every name that starts with `deepseek-`. Any other is refused, in both modes. See [Limits](#limits). |
 | `GUARD_MAX_TOKENS` | — | The most output one answer may ask for: a larger `max_tokens` or `max_completion_tokens` is lowered to it. |
 | `GUARD_RATE` | — | Requests a minute, for the whole guard — with [profiles](#profiles), for each of them; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
@@ -739,7 +767,7 @@ must not see personal data at all, or one strangers write to — set
 
 ```bash
 cd guard
-deno task test          # 100 tests: extraction, agent rules, routes, tokens, profiles, end to end against fake providers
+deno task test          # 104 tests: extraction, agent rules, routes, tokens, profiles, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.

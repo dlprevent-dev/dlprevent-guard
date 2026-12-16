@@ -40,7 +40,7 @@ import {
   type PolicySettings,
   type Verdict,
 } from "../supabase/functions/_shared/policy_engine.ts";
-import { profilesOf } from "./profiles.ts";
+import { type Current, follow, managedOf, profilesOf } from "./profiles.ts";
 import { BRIDGE, evaluateAgentActions, type ToolCall, unbridge } from "./agent_rules.ts";
 import { evaluateOverrides } from "./languages.ts";
 
@@ -1158,12 +1158,44 @@ function unscannable(message: string, anthropic: boolean, status = 403): Respons
 
 /** One handler per profile, one for the routes without. Each remembers on its
  *  own what it has scanned: what a lax profile let through is not thereby
- *  seen by a strict one. */
+ *  seen by a strict one. `use` puts other profiles in force, from the next
+ *  request on; one that stayed the same keeps its memory and its count. */
 export function profiled(cfg: Config, byRoute: { [route: string]: Config }, writeLog: (r: Record) => Promise<void>) {
-  const handlers = new Map([cfg, ...Object.values(byRoute)].map((c) => [c, handler(c, writeLog)]));
-  return (req: Request): Promise<Response> => {
+  const plain = handler(cfg, writeLog);
+  /** By route, and by everything the profile sets. */
+  let at = new Map<string, typeof plain>();
+  let kept = new Map<string, typeof plain>();
+  const use = (byRoute: { [route: string]: Config }) => {
+    const next = new Map<string, typeof plain>();
+    at = new Map(Object.entries(byRoute).map(([name, c]) => {
+      const key = JSON.stringify(c);
+      const h = next.get(key) ?? kept.get(key) ?? handler(c, writeLog);
+      next.set(key, h);
+      return [name, h];
+    }));
+    kept = next;
+  };
+  use(byRoute);
+  const serve = (req: Request): Promise<Response> => {
     const to = route(cfg, new URL(req.url).pathname);
-    return handlers.get((to && byRoute[to.name ?? ""]) ?? cfg)!(req);
+    return ((to && at.get(to.name ?? "")) ?? plain)(req);
+  };
+  return Object.assign(serve, { use });
+}
+
+/** `status.json`, beside the verdicts: what the dashboard shows as in force.
+ *  Names and modes, never a key or a token. `at` is now: an old one says the
+ *  guard is not running. */
+export function statusOf(cfg: Config, managed: boolean, now: Current | undefined, error?: string) {
+  return {
+    at: new Date().toISOString(),
+    managed,
+    version: now?.version ?? null,
+    error: error ?? null,
+    routes: [...(cfg.fallback ? [""] : []), ...Object.keys(cfg.routes)].map((name) => {
+      const c = now && (now.byRoute[name] ?? cfg);
+      return { route: name || null, profile: c?.profile ?? null, mode: c?.mode ?? null };
+    }),
   };
 }
 
@@ -1590,13 +1622,39 @@ if (import.meta.main) {
     console.log(`guard: ${r.hint ? "hint: " : ""}${r.direction} ${r.verdict} ${r.action} ${r.layers.map((l) => l.rule ?? l.layer).join(",")}`);
     await Deno.writeTextFile(r.hint ? hints : cfg.log, JSON.stringify(r) + "\n", { append: true, create: true });
   };
-  let byRoute: { [route: string]: Config };
+  const managed = Deno.env.get("GUARD_MANAGED") === "1";
+  const current = async (): Promise<Current> => {
+    let text: string | undefined;
+    if (managed) {
+      try {
+        text = await Deno.readTextFile("/etc/dlprevent-guard/managed/guard.json");
+      } catch (e) {
+        // Not written yet: `.env` holds until it is.
+        if (!(e instanceof Deno.errors.NotFound)) throw e;
+      }
+    }
+    const wanted = text === undefined ? undefined : managedOf(text);
+    const byRoute = await profilesOf(cfg, Deno.env.toObject(), (name) => Deno.readTextFile(`/etc/dlprevent-guard/profiles/${name}.json`), wanted);
+    return { byRoute, version: wanted?.version };
+  };
+  const statusFile = cfg.log.replace(/[^/]*$/, "status.json");
+  const tell = async (now: Current | undefined, error?: string) => {
+    try {
+      await Deno.writeTextFile(statusFile, JSON.stringify(statusOf(cfg, managed, now, error)) + "\n");
+    } catch (e) {
+      console.error("guard: status not written:", e instanceof Error ? e.message : e);
+    }
+  };
+  let first: Current;
   try {
-    byRoute = await profilesOf(cfg, Deno.env.toObject(), (name) => Deno.readTextFile(`/etc/dlprevent-guard/profiles/${name}.json`));
+    first = await current();
   } catch (e) {
-    console.error(e instanceof Error ? e.message : e);
+    const why = e instanceof Error ? e.message : String(e);
+    console.error(why);
+    await tell(undefined, why);
     Deno.exit(1);
   }
+  const byRoute = first.byRoute;
   const port = Number(Deno.env.get("GUARD_PORT") ?? "8787");
   // Whoever reaches the guard spends the provider key it carries. The
   // container sets 0.0.0.0 and publishes the port on 127.0.0.1 only.
@@ -1614,7 +1672,22 @@ if (import.meta.main) {
   if (open.length && [fallback, ...Object.values(routes)].some((u) => u?.token)) {
     console.log(`  WARNING: ${open.join(", ")} asks for no token: whoever reaches the guard uses its key and its profile`);
   }
+  if (managed) console.log(`  profiles from the dashboard: ${first.version === undefined ? "none yet, .env holds" : `version ${first.version}`}`);
   const handle = profiled(cfg, byRoute, write);
+  const again = follow(first, current, (next) => {
+    handle.use(next.byRoute);
+    const each = statusOf(cfg, managed, next).routes.filter((r) => r.profile).map((r) => `/${r.route ?? "v1"} ${r.profile} (${r.mode})`);
+    console.log(`guard: profiles changed${next.version === undefined ? "" : `, version ${next.version}`}: ${each.join(", ") || "none"}`);
+  });
+  let told: string | undefined;
+  const look = async () => {
+    const { now, error } = await again();
+    if (error && error !== told) console.error(`guard: profiles not taken over, the last ones stay: ${error}`);
+    told = error;
+    await tell(now, error);
+    setTimeout(look, 10_000);
+  };
+  await look();
   // One line per request: whether the agent goes through the guard at all
   // is the first thing anyone asks, and findings alone cannot answer it.
   // Method, path, status and time — no body, no header.

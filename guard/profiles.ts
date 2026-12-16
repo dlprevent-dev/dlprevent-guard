@@ -132,26 +132,103 @@ function apply(base: Config, name: string, p: Profile): Config {
   };
 }
 
+/** What the DLPrevent dashboard wants (`GUARD_MANAGED=1`): the file its agent
+ *  on this host writes. */
+export interface Managed {
+  /** Counted by the dashboard; the status says which one is in force. */
+  version: number;
+  profiles: { [name: string]: unknown };
+  /** A profile by route name, and the one for every route without. */
+  routes: { [route: string]: string };
+  default?: string;
+}
+
+/** Where scanned text goes, and the key for it: `.env` and the files on this
+ *  host decide that, nobody who reaches the dashboard. */
+const HOST_ONLY = ["classifier_endpoint_url", "classifier_api_key", "threat_intel_feed_url"];
+
+const isObject = (v: unknown): v is { [k: string]: unknown } => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** Throws on what cannot be meant, like a profile does. */
+export function managedOf(text: string): Managed {
+  const bad = (why: string) => new Error(`from the dashboard: ${why}`);
+  let m: unknown;
+  try {
+    m = JSON.parse(text);
+  } catch (e) {
+    throw bad(e instanceof Error ? e.message : String(e));
+  }
+  if (!isObject(m)) throw bad("must be a JSON object");
+  const { version, profiles = {}, routes = {}, default: rest, ...more } = m;
+  const stray = Object.keys(more)[0];
+  if (stray !== undefined) throw bad(`${stray} is not known to this guard`);
+  if (!Number.isSafeInteger(version)) throw bad("version must be a whole number");
+  if (!isObject(profiles)) throw bad("profiles must be an object");
+  if (!isObject(routes) || ![...Object.values(routes), rest ?? "-"].every((n) => typeof n === "string" && n.trim())) throw bad("routes and default must name profiles");
+  for (const [name, p] of Object.entries(profiles)) {
+    if (Object.hasOwn(BUILT_IN, name)) throw bad(`profile "${name}" is built in; give it another name`);
+    const key = isObject(p) ? HOST_ONLY.find((k) => Object.hasOwn(p, k)) : undefined;
+    if (key) throw bad(`profile "${name}": ${key} can only be set on the guard's host`);
+  }
+  return { version: version as number, profiles, routes: routes as Managed["routes"], default: rest as string | undefined };
+}
+
 const VARIABLE = "GUARD_PROFILE_";
 
 /** The configuration of every route that has a profile, `""` for the default
  *  provider: `GUARD_PROFILE_CODER=operator` for the route `coder`,
  *  `GUARD_PROFILE_DEFAULT` for all that have none of their own. Routes with
- *  the same profile share one. Throws on what cannot be meant. */
-export async function profilesOf(base: Config, env: { [k: string]: string }, read: (name: string) => Promise<string>): Promise<{ [route: string]: Config }> {
+ *  the same profile share one. What the dashboard says about a route goes
+ *  before `.env`, its profile before a file of that name. Throws on what
+ *  cannot be meant. */
+export async function profilesOf(base: Config, env: { [k: string]: string }, read: (name: string) => Promise<string>, managed?: Managed): Promise<{ [route: string]: Config }> {
   const variable = (route: string) => VARIABLE + route.toUpperCase().replace(/-/g, "_");
   const routes = Object.keys(base.routes);
   const meant = [VARIABLE + "DEFAULT", ...routes.map(variable)];
   for (const [k, v] of Object.entries(env)) {
     if (k.startsWith("GUARD_PROFILE") && v && !meant.includes(k)) throw new Error(`${k}: no such route; one of ${meant.join(", ")}`);
   }
+  const stray = Object.keys(managed?.routes ?? {}).find((r) => !routes.includes(r));
+  if (stray !== undefined) throw new Error(`from the dashboard: no route "${stray}"; one of ${routes.join(", ")}`);
+  const own = (name: string) => managed && Object.hasOwn(managed.profiles, name) ? Promise.resolve(JSON.stringify(managed.profiles[name])) : read(name);
+  const given = (route: string) =>
+    (route && ((managed && Object.hasOwn(managed.routes, route) && managed.routes[route]) || env[variable(route)])) || managed?.default || env[VARIABLE + "DEFAULT"];
   const made = new Map<string, Config>();
   const out: { [route: string]: Config } = {};
   for (const route of ["", ...routes]) {
-    const name = ((route && env[variable(route)]) || env[VARIABLE + "DEFAULT"])?.trim();
+    const name = given(route)?.trim();
     if (!name) continue;
-    if (!made.has(name)) made.set(name, apply(base, name, await load(name, base.settings, read)));
+    if (!made.has(name)) made.set(name, apply(base, name, await load(name, base.settings, own)));
     out[route] = made.get(name)!;
   }
   return out;
+}
+
+/** What is in force, and since which version of the dashboard's. */
+export interface Current {
+  byRoute: { [route: string]: Config };
+  version?: number;
+}
+
+/** Reads the profiles again, once per call, and hands on what changed. What
+ *  cannot be read or meant changes nothing: the last good ones stay. Returns
+ *  what is in force and why the newest is not, if it is not. */
+export function follow(start: Current, read: () => Promise<Current>, use: (next: Current) => void): () => Promise<{ now: Current; error?: string }> {
+  let now = start;
+  let was = JSON.stringify(start);
+  return async () => {
+    try {
+      const next = await read();
+      // Deleted, it would give way to `.env`, which may allow more.
+      if (now.version !== undefined && next.version === undefined) throw new Error(`from the dashboard: the file is gone, version ${now.version} stays`);
+      const is = JSON.stringify(next);
+      if (is !== was) {
+        use(next);
+        [now, was] = [next, is];
+      }
+      return { now };
+    } catch (e) {
+      return { now, error: e instanceof Error ? e.message : String(e) };
+    }
+  };
 }
