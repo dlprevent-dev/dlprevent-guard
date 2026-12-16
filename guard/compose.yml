@@ -29,6 +29,9 @@ services:
       - /var/log/dlprevent-guard:/var/log/dlprevent-guard
       # Your own profiles, see profiles/example.json and the README.
       - ./profiles:/etc/dlprevent-guard/profiles:ro
+      # With GUARD_MANAGED=1: the profiles made in the DLPrevent dashboard,
+      # written by its agent on this host. Read only, like your own.
+      - /etc/dlprevent-guard:/etc/dlprevent-guard/managed:ro
       # - ./policy.json:/etc/dlprevent-guard/policy.json:ro
     # Root inside, but with nothing to be root with: no capabilities, no
     # writable filesystem except the verdict log. Root only so the log
