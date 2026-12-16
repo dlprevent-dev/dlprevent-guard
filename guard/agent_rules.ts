@@ -739,6 +739,68 @@ export interface ToolCall {
   arguments: string;
 }
 
+/** Hermes's Tool Search, on by default: MCP tools and some built-in ones
+ *  (`cronjob_manage`, `browser_vault`, …) are not called by their name but
+ *  through this one, `{"calls": [{"name": …, "arguments": …}]}`. */
+export const BRIDGE = "tool_call";
+const isBridge = (name: string | undefined) => name?.trim().toLowerCase() === BRIDGE;
+
+/** JSON as Hermes's Python reads it: a raw line break inside a string is
+ *  allowed, and stays one — two commands must not become one. */
+function lenient(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    // deno-lint-ignore no-control-regex
+    return JSON.parse(s.replace(/"(?:\\[\s\S]?|[^"\\])*(?:"|$)/g, (m) => m.replace(/[\u0000-\u001f]/g, (c) => JSON.stringify(c).slice(1, -1))));
+  }
+}
+
+/** What `str.strip()` takes off a name and `trim()` leaves on. */
+// deno-lint-ignore no-control-regex
+const strip = (s: string) => s.replace(/^[\s\u0000-\u001f\u0085]+|[\s\u0000-\u001f\u0085]+$/g, "");
+
+/** The calls inside one bridge call, in every shape Hermes takes: a list, one
+ *  object, either as a JSON string, or the older `{"name", "arguments"}`.
+ *  Throws on anything else. */
+function inside(args: string): ToolCall[] {
+  const outer = lenient(args) as { calls?: unknown; name?: unknown; arguments?: unknown };
+  let calls: unknown = outer.calls ?? outer;
+  if (typeof calls === "string") calls = lenient(calls);
+  const list = (Array.isArray(calls) ? calls : [calls]) as { name?: unknown; arguments?: unknown }[];
+  if (list.length === 0) throw new Error("no calls");
+  return list.map((c) => {
+    if (typeof c.name !== "string" || !strip(c.name)) throw new Error("a call without a name");
+    let a = c.arguments ?? {};
+    if (typeof a === "string") a = strip(a) ? lenient(a) as object : {};
+    return { name: strip(c.name), arguments: JSON.stringify(a) };
+  });
+}
+
+/** The tools an answer really calls: the ones inside each call through
+ *  Hermes's bridge, by name beside it and as calls in its place. One that
+ *  cannot be read stays as it is, under the full command rules, and is
+ *  `unreadable`: which tool it calls nobody knows. */
+export function unbridge(names: string[], calls: ToolCall[]): { names: string[]; calls: ToolCall[]; unreadable: boolean } {
+  if (!names.some(isBridge)) return { names, calls, unreadable: false };
+  const out = { names: [...names], calls: [] as ToolCall[], unreadable: !calls.some((c) => isBridge(c.name)) };
+  for (const c of calls) {
+    if (!isBridge(c.name)) {
+      out.calls.push(c);
+      continue;
+    }
+    try {
+      const inner = inside(c.arguments);
+      out.calls.push(...inner);
+      out.names.push(...inner.map((i) => i.name!));
+    } catch {
+      out.calls.push(c);
+      out.unreadable = true;
+    }
+  }
+  return out;
+}
+
 /** Tools whose arguments carry file contents rather than shell commands.
  *  Scanning file bodies as shell commands blocks normal code (`fetch()` beside
  *  `.env`, docs naming `webhook.site`); scanning their target paths catches

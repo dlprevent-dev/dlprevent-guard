@@ -385,7 +385,8 @@ In `compose.yml`, take the `#` off the `./policy.json` line under
   "tool_allowlist": [
     "web_search", "web_extract", "read_file", "search_files", "write_file", "patch",
     "terminal", "process_manage", "memory", "session_search", "todo_list",
-    "skills_list", "skill_view", "clarify", "delegate_task", "vision_analyze"
+    "skills_list", "skill_view", "clarify", "delegate_task", "vision_analyze",
+    "tool_search", "tool_describe"
   ],
   "tool_denylist": ["cronjob_manage", "skill_manage", "browser_vault", "computer_use", "manage_connections"],
   "enable_trained_classifier": true,
@@ -399,13 +400,40 @@ classifier: drop its two lines from the policy and the `--profile`).
 **What the tool lists do.** A tool call in the model's answer to a tool not
 in `tool_allowlist`, or in `tool_denylist`, is a `block` finding: in block
 mode the answer is refused before the agent runs the call. The deny list
-wins; names are compared without regard to case. An MCP tool needs its own
-entry. The example keeps what an agent needs for its work and denies what
+wins; names are compared without regard to case, and `*` stands for any run
+of characters. The example keeps what an agent needs for its work and denies what
 outlives the conversation or reaches past it: scheduled jobs, writing its
 own skills, the browser's password vault, the desktop, account
 connections. `"tool_governance_action": "flag"` reports instead of refusing.
 
-The names above are Hermes's own on its `main` branch in November 2026;
+**MCP tools** are called `mcp__<server>__<tool>`. Allow a whole server and
+take single tools out again:
+
+```json
+{
+  "tool_allowlist": ["read_file", "tool_search", "tool_describe", "mcp__github__*"],
+  "tool_denylist": ["mcp__*__delete_*"]
+}
+```
+
+**Hermes's Tool Search** (`tools.tool_search`, on by default) does not call
+MCP tools by their name, nor some of its own — `cronjob_manage`,
+`browser_vault`, `computer_use`, `todo_list`, `process_manage`,
+`session_search` and others — but through one tool, `tool_call`. The guard
+looks inside: the lists and the command rules apply to the tool it carries, in
+every form Hermes accepts. So `tool_call` itself needs no entry; on the deny
+list it shuts off everything behind it. `tool_search` and `tool_describe`,
+which only look tools up, are tools like any other. A `tool_call` that does not
+say which tool it is for is a `block` finding of its own
+(`tool_call_unreadable`) as soon as tool lists are on.
+
+**Not seen: scripts.** `execute_code` runs Python that can call Hermes's tools
+itself, the ones behind Tool Search included. The guard reads the script with
+its command rules but does not hold the lists against the tools it calls.
+Whoever relies on the lists leaves `execute_code` off the allow list, or puts
+it on the deny list.
+
+The names above are Hermes's own on its `main` branch in December 2026;
 they change between versions and with every MCP server and plugin. To find
 yours: run a few days in flag mode with your list, then
 
@@ -414,7 +442,7 @@ grep tool_not_allowlisted /var/log/dlprevent-guard/verdicts.jsonl
 ```
 
 — each finding's reason names the tool (`Tool "kanban_create" is not on
-the allow list`). Add what belongs to the agent's work, then switch to
+the allow list`), and so does its `origin`. Add what belongs to the agent's work, then switch to
 `GUARD_MODE=block`. A tool Hermes does not offer cannot be called at all:
 turning off what the agent does not need in Hermes's own tool settings is
 the first lock, this list the second.
@@ -475,7 +503,7 @@ All in `guard/.env`, read when the container starts.
 | `GUARD_MODE` | `flag` | `flag`: forward everything, report findings. `block`: refuse a request whose verdict is `block` with a 403, and withhold that content when it comes again. A streamed answer is held until it has ended and then passed on or refused; in flag mode it streams through. |
 | `GUARD_UPLOAD_HOSTS` | — | Hosts the agent may upload files to, besides loopback, comma-separated; `*.corp.example` covers its subdomains, `s3://my-bucket` or `gs://my-bucket` names a bucket and `rclone:backup` an rclone remote. In block mode an upload (`curl -d @…`, `scp`, `rsync` …) there is reported, not refused. Write a local `.zip` as `./build.zip`: `build.zip` could be a host. Every other upload, and one whose destination the guard cannot read, is refused. |
 | `GUARD_TRUST_USER` | — | `1`: in block mode, what the user typed and the system prompt are reported but never refused. For an agent only its owner can talk to (Hermes's platform allowlist): the owner is not the threat, what reaches the agent from outside is. Tool results, memory, skills, cron jobs, subagent tasks and the agent's own commands are still refused. Without it, a person may be typing Hermes's markers: what they enclose is then also checked for text turned around with direction overrides. |
-| `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed. `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
+| `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed; `*` in a name stands for any characters, and calls through Hermes's `tool_call` count as the tool inside ([What the tool lists do](#recommended-setup)). `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
 | `GUARD_MODELS` | — | The models the agent may ask for, comma-separated; `deepseek-*` for every name that starts with `deepseek-`. Any other is refused, in both modes. See [Limits](#limits). |
 | `GUARD_MAX_TOKENS` | — | The most output one answer may ask for: a larger `max_tokens` or `max_completion_tokens` is lowered to it. |
 | `GUARD_RATE` | — | Requests a minute, for the whole guard; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
@@ -505,7 +533,10 @@ findings, one JSON line each, in `/var/log/dlprevent-guard/verdicts.jsonl`:
 ```
 
 The most specific rule comes first: that is the reason the DLPrevent
-dashboard shows. `"verdict":"sanitize"` goes with `"action":"forwarded"`: in
+dashboard shows. `origin` is the tool a finding is about: the one whose result
+or description it was, or the one the model called against the tool lists —
+by its own name, not by the id of the call or Hermes's `tool_call`.
+`"verdict":"sanitize"` goes with `"action":"forwarded"`: in
 block mode the piece went on masked, in flag mode as it came.
 
 ## When it does not work
@@ -519,6 +550,8 @@ block mode the piece went on masked, in flag mode as it came.
 | Findings on ordinary tool output (hashes, base64, code) | a version before `a9faa21` | `git pull && docker compose up -d --build` |
 | The model's *warning* about an attack is reported as the attack | a version before `e0275e4` | `git pull && docker compose up -d --build` |
 | The agent gets `403 … model_not_allowed` | the model it asked for is not in `GUARD_MODELS` — a subagent or helper task often uses another one | add it, `docker compose up -d` |
+| Every MCP tool refused with `tool_not_allowlisted` for `tool_call` | a guard from before it looked inside Hermes's Tool Search | `git pull && docker compose up -d --build` |
+| `tool_not_allowlisted` for `mcp__…` | MCP tools need an entry, or a pattern for their server | `"mcp__<server>__*"` in `tool_allowlist`, `docker compose up -d` |
 | The agent stalls, the log shows `-> 429` and `rate_limited` | more requests a minute than `GUARD_RATE` — a busy agent with subagents makes several per turn | raise `GUARD_RATE` |
 | No `trained_classifier` finding ever, `trained classifier error` in the guard log | the classifier container is not running, or still fetching its model | `docker compose --profile classifier up -d`, `docker compose logs classifier` |
 | Block mode refuses everything, or every tool call, with `guard_scan_failed` | the scanner throws — most often on a `GUARD_POLICY` file with a value of the wrong type (a list written as a string) | `docker compose logs guard` names the error after `not scanned:`; fix the policy file, `docker compose up -d` |
@@ -527,7 +560,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 86 tests: extraction, agent rules, routes, end to end against fake providers
+deno task test          # 90 tests: extraction, agent rules, routes, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.
