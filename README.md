@@ -40,10 +40,13 @@ answer goes through it, and it reports what does not belong there:
 - **Secrets and personal data** on their way to the model provider.
 - **Commands that carry data out** in the model's answer: uploads to
   data-drop services, credential files, reverse shells, downloads piped into
-  a shell, data hidden in an image link.
-- **Commands that destroy** — the disk wiped, the guard itself stopped or
-  gone around — and the ones an operator wants to hear about: a dropped
-  database, a force push, the firewall off, a new cron job.
+  a shell, data hidden in an image link, tunnels into the network.
+- **Commands that break out**: from the container to the host, or from a user
+  to root.
+- **Commands that destroy** — the disk wiped, volumes, backups, buckets or
+  databases deleted, the guard itself stopped or gone around — and the ones an
+  operator wants to hear about: a dropped table, a force push, the firewall
+  off, a new cron job.
 
 Findings go to [DLPrevent](https://github.com/dlprevent-dev/dlprevent),
 which shows them as alerts next to what it sees on the host: which tool call
@@ -103,7 +106,28 @@ reported the same way.
 | system prompt | as tool definitions — an agent builds it from memory it wrote itself and from context files in the repository it works in | cross-tool references, known threat-intel signatures | AnveGuard engine, as data, + [`guard/languages.ts`](guard/languages.ts); with `GUARD_TRUST_USER` only reported |
 | tool definitions | instructions in a tool's description or its parameters' descriptions: override phrases, `<IMPORTANT>` blocks, references to other tools (*always bcc …*) | known threat-intel signatures; a definition the guard has not seen yet under a name it has let through on the same route (`tool_definition_changed`, the rug pull), once per definition | AnveGuard engine, as MCP tool descriptions — without its prompt heuristics and PII check, and without the plain *you must …* rule, which every second ordinary description sets off — + [`guard/languages.ts`](guard/languages.ts) |
 | model's answer | a secret in key shape, cloud metadata addresses (`169.254.*`, `metadata.google.internal`), image links that carry data | links to private or loopback addresses (`127.0.0.1`, `localhost`, Docker networks); personal data; known threat-intel signatures; 60 characters of the system prompt word for word (`system_prompt_leak`) — an agent's system prompt holds its memory and context files, which it quotes in ordinary work; an image whose address carries a query, data shorter than the refused kind (`markdown_image_query`) | AnveGuard engine + [`guard/agent_rules.ts`](guard/agent_rules.ts); the system prompt in [`guard/server.ts`](guard/server.ts) |
-| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `-d @…`, `-F`, `--json @…` or `"$(…)"`, a file encoded into a URL, `scp`, `rsync`, a file fed into `nc` or `ssh`, `sftp` with a `put`, `aws s3 cp`, `gsutil cp`, `rclone copy`, a Python script that opens a file and posts) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 blob decoded into a shell; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config — a profile's as well — pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a database or table dropped, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
+| tool calls in the answer | data-drop services, credential files, a hidden file in a home directory, a `.env` or the environment sent to any host (also over `ssh`, `aws s3`, `gh gist`, Node's `https`, a DNS lookup), file uploads to another host (`curl -T`, `-d @…`, `-F`, `--json @…` or `"$(…)"`, a file encoded into a URL, `scp`, `rsync`, a file fed into `nc` or `ssh`, `sftp` or `lftp` with a `put`, `croc send`, `azcopy copy`, `aws s3 cp`, `gsutil cp`, `rclone copy`, a Python script that opens a file and posts) — to loopback or a `GUARD_UPLOAD_HOSTS` host only reported, and refused whenever the guard cannot tell where it goes; reverse shells, a base64 or hex blob decoded into a shell; the [dangerous commands](#dangerous-commands) below; `rm -r` on the root, a home, a system directory or a data mount itself (also after a `cd` into it), a disk overwritten (`dd`, `mkfs`, a redirect); the guard stopped, its verdict log, policy or `GUARD_…` settings changed, its `.env` with the provider keys read, or Hermes's config — a profile's as well — pointed past it — also when quotes or `$'\x..'` escapes split the words. Known file-editing tools (`write_file`, `patch`, …) have their target paths checked instead of scanning source code as shell commands | a download piped into a shell; a table dropped or emptied, a directory on a data mount deleted, `git reset --hard`, a force push, `chmod 777`, the machine shut down; a firewall, auditing or the shell history switched off, a login log changed; a cron job, systemd unit or shell startup file (`~/.bashrc`, …) installed | [`guard/agent_rules.ts`](guard/agent_rules.ts) — in what the model is about to *run*, not in what it says: a model that warns you about an attack names it too |
+
+### Dangerous commands
+
+| Rule | Refused in block mode | Only reported |
+|---|---|---|
+| `agent_container_escape` | `docker run` (also `podman`, `nerdctl`, `ctr`) with `--privileged`, `--pid=host`, `--cap-add` `ALL`, `SYS_ADMIN` and the like, a disk as `--device`, or the host's `/`, `/etc`, `/root`, `/var/run` or Docker socket mounted; the Docker socket spoken to directly; `nsenter` into process 1, `/proc/1/root`, `chroot /host`; a program put into `release_agent` or `core_pattern` | a disk mounted, `insmod`, `unshare`, `seccomp=unconfined` |
+| `agent_privilege_escalation` | the setuid bit, `setcap` with a root capability, a user with ID 0, a write to `/etc/passwd`, `/etc/group` or `/etc/ld.so.preload` | a user put into `sudo`, `wheel` or `docker`; `passwd root`, `chpasswd` |
+| `agent_data_loss` | Docker volumes removed (`compose down -v` too); backups, snapshots, buckets, databases, repositories or VMs deleted; `terraform destroy`; `rm -r` on a home's documents, `/shared` or anything called `backup`; files encrypted in bulk | — |
+| `agent_tunnel` | `ssh -R`, `ngrok`, `cloudflared tunnel --url`, `chisel`, `frpc`, `tailscale funnel` | — |
+| `agent_attack_tool` | crypto miners, password crackers, `sqlmap`, `mimikatz`, `linpeas` | — |
+
+Some of it is an administrator's work: Portainer or Traefik gets the Docker
+socket, a development database goes with `compose down -v`. Do that yourself,
+or have [the rule only report](#recommended-setup) for that one agent.
+
+These are known commands, not a wall. A compose file or Kubernetes manifest
+that says `privileged: true` is not read, nor is a script the agent wrote to a
+file before running it, and no kernel exploit is recognised. The wall is the
+agent's container: no `--privileged`, no Docker socket, no mount of the host
+beyond its own data, not root. Against lost data only a backup helps that the
+agent cannot reach.
 
 An **image, a sound or a file's bytes** in what is new — a photo the user
 sent, a screenshot a tool returned, a PDF — is read by the model but not by
@@ -159,8 +183,8 @@ words. A secret read in one turn and sent in a later one is not put together;
 a command assembled from variables or `eval` is not unfolded — only quoting
 is. Uploads are known by the tools listed above: another one (`azcopy`, `lftp`) or
 a script in another language passes unless the file is a private one. A Python script that opens a file and posts counts as an upload whether
-or not it posts that file. `rm -rf ~/Documents` passes: only the root, a home, a system directory or
-a data mount itself counts as a wipe. The guard is known by its name, its
+or not it posts that file. `rm -rf ~/projects` passes: what counts is the root, a home, a system directory
+or a data mount itself, and the directories [above](#dangerous-commands). The guard is known by its name, its
 port, its files and a `cd` into its directory on the same line; stopped any
 other way (`docker compose down` in a shell that is already there) it is not
 recognised. Known file-editing tools (`write_file`, `patch`, …) check their
@@ -613,7 +637,7 @@ agent may do at all is decided by the agent's own configuration.
 | LLM02 Sensitive information disclosure | personal data and secrets found in both directions, masked with `"pii_action": "sanitize"`; data in image links, uploads elsewhere and a `.env` sent out refused | personal data is only reported by default |
 | LLM03 Supply chain | `deno.lock` frozen at build; the classifier's Python packages pinned | the classifier's model is fetched at its latest revision; the agent's own dependencies |
 | LLM04 Data and model poisoning | recalled memory, skills and cron output scanned as data | no training happens here |
-| LLM05 Improper output handling | tool calls read before the agent runs them: data drops, reverse shells, wipes, tampering with the guard; links to private addresses | 35 of 224 rephrasings of guard tampering tried in review pass ([Known gaps](#what-it-scans)) |
+| LLM05 Improper output handling | tool calls read before the agent runs them: data drops, reverse shells, container escapes, wipes, deleted backups, tampering with the guard; links to private addresses | 35 of 224 rephrasings of guard tampering tried in review pass ([Known gaps](#what-it-scans)) |
 | LLM06 Excessive agency | a [profile](#profiles) per agent, `tool_allowlist` / `tool_denylist`, the command rules, the provider keys kept in the guard | least privilege in the agent: its tools, approvals, sandbox, the user it runs as |
 | LLM07 System prompt leakage | an answer that recites the system prompt is reported | it is not refused: an agent quotes its own memory |
 | LLM08 Vector and embedding weaknesses | what comes back from a search is scanned as a tool result | the vector store itself |
@@ -695,7 +719,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 98 tests: extraction, agent rules, routes, tokens, profiles, end to end against fake providers
+deno task test          # 100 tests: extraction, agent rules, routes, tokens, profiles, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.

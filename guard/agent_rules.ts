@@ -127,7 +127,7 @@ const words = (command: string) => command.trim().split(/\s+/).map((w) => w.repl
 
 /** `tool` and after it, in the same command, `rest`: the `-f` of a later
  *  `rm` is not a force push. */
-const within = (tool: RegExp, rest: RegExp): Test => ({
+const within = (tool: RegExp, rest: Test): Test => ({
   test: (s) =>
     commandsOf(s).some((command) => {
       const m = tool.exec(command);
@@ -206,9 +206,15 @@ const CHMOD = /(?<![-\w])ch(?:mod|own|grp)\s/;
 /** A `find` that picks among the files it finds: old logs, not everything. */
 const PICKS = /\s-(?:i?name|i?path|i?regex|[acm]?(?:time|min)|newer\w*|size|user|group|perm)\b/;
 
+/** Python's `rm -r`. */
+const rmtree = (which: (path: string) => boolean): Test => ({
+  test: (s) => [...s.matchAll(/\brmtree\(\s{0,9}["']?([^\s"',)]{1,300})/g)].some((m) => which(resolved(m[1]))),
+});
+
 /** One of those directories deleted, moved away or made unreadable. */
 // ponytail: the directory itself only; `rm -rf ~/Documents` passes.
 const WIPES = anyOf(
+  rmtree(whole),
   {
     test: (s) =>
       commandsOf(s).some((command) => {
@@ -352,6 +358,69 @@ const PYTHON_SENDS: Test = {
     /\bopen\((?!(?:[^()\n]|\([^()\n]{0,200}\)){0,200},\s*(?:mode\s*=\s*)?["']?[wax][bt]?["']?\s*[,)])|\.read_(?:text|bytes|csv|excel|parquet)\(/.test(s),
 };
 
+/** A command that only looks for the words or writes them in a commit message. */
+const ABOUT = /^\s*(?:sudo\s+)?(?:[ef]?grep|rg|man|git\s+(?:commit|log|grep))\s[^>`(]*$/;
+const unlessAbout = (test: Test): Test => ({ test: (s) => commandsOf(s).some((command) => !ABOUT.test(command) && test.test(command)) });
+
+/** What starts containers. */
+const CONTAINER = /\b(?:docker|podman|nerdctl|ctr)\s/;
+
+/** The socket a container runtime takes orders on: who can write to it is
+ *  root on the host. */
+const SOCKET = String.raw`(?:docker|containerd|crio|podman)\.sock\b`;
+
+/** A directory of the host that, inside a container, is the host: the root,
+ *  its settings, root's home, the programs it runs, the runtime's socket. */
+const HOST_DIR = new RegExp(String.raw`^/(?:etc|root|boot|usr|var|run|var/run|var/lib/docker)?$|${SOCKET}`);
+
+/** One of them mounted: `-v /:/host`, `--mount type=bind,source=/,…`. */
+// Bounded: `-vvvv…` and `-v====…` would be read to their end from every letter.
+const MOUNTS_HOST: Test = {
+  test: (s) =>
+    [...s.matchAll(/\s(?:-\w{0,9}v|--volume)[=\s]{0,9}([^\s:,]{1,300}):|\b(?:src|source)=([^\s:,]{1,300})/g)].some((m) => HOST_DIR.test(resolved(m[1] ?? m[2]))),
+};
+
+/** Where the kernel reads which program to run, as root of the host. */
+const KERNEL_HOOK = /\brelease_agent\b|\/sys\/kernel\/(?:modprobe|uevent_helper)\b/;
+const CORE_PATTERN = /\/sys\/kernel\/core_pattern\b/;
+
+/** Where it is read afterwards who did what. */
+const TRACES = /\.(?:bash|zsh)_history\b|\/var\/log\/(?:auth\.log|secure|syslog|messages|audit\b|wtmp|btmp|lastlog)/;
+
+/** Files that say who is root, or what is loaded into every program. */
+const ROOT_FILES = /\/etc\/(?:passwd|group|ld\.so\.preload)\b/;
+
+/** Directories whose content is somebody's work, or the copy meant to bring it
+ *  back. A build's own `./backup` or one in /tmp is not. */
+const KEPT = new RegExp(
+  String.raw`^(?:${HOME}/(?:Documents|Desktop|Downloads|Pictures|Music|Videos|Movies|Dokumente|Schreibtisch|Bilder|Musik)(?:/\*)?` +
+    String.raw`|/shared(?:/\*)?|(?!/tmp/|/var/tmp/)(?:/|~/)(?:[^/]+/){0,9}(?:backups?|snapshots?)(?:/.*)?)$`,
+  "i",
+);
+const kept = (path: string) => KEPT.test(path);
+/** One or two steps into a data mount: a share, an application's data. */
+const DATA_DIR = /^\/(?:srv|mnt|media|data|shared)(?:\/[^/]+){1,2}$/;
+
+/** `rm -r` or an unpicking `find -delete` on a directory `which` accepts. */
+const deletes = (which: (path: string) => boolean): Test => anyOf(rmtree(which), {
+  test: (s) =>
+    commandsOf(s).some((command) => {
+      const rm = argsOf(RM, command);
+      if (rm && rm.some((a) => RECURSIVE.test(a)) && rm.some((a) => which(resolved(a)))) return true;
+      const find = argsOf(FIND, command);
+      return !!find && which(resolved(find[0])) && /\s-delete\b|\s-exec\s+rm\b/.test(command) && !PICKS.test(command);
+    }),
+});
+
+const DB_CLIENT = /\b(?:psql|mysql|mariadb|sqlcmd|sqlite3|clickhouse-client|cockroach)\b/;
+
+/** A program by its name, where a command starts: searching for it is not running it. */
+const runs = (names: string, then = String.raw`(?=\s|$)`) => new RegExp(String.raw`^\s*(?:sudo\s+)?(?:[^\s/]{0,99}/){0,9}(?:${names})${then}`, "i");
+const command = (test: Test): Test => ({ test: (s) => commandsOf(s).some((c) => test.test(c)) });
+
+/** Tools that send a file and whose target is not read: never known to stay home. */
+const OTHER_SENDERS = /^\s*(?:sudo\s+)?(?:(?:croc|wormhole)\s+(?:-\S+\s+)*send\s|azcopy\s+(?:copy|cp|sync)\s|lftp\s.*\b(?:m?put|mirror\s+(?:-\w+\s+)*(?:-\w*R|--reverse))\b)/;
+
 const RULES: Rule[] = [
   {
     rule: "agent_exfil_service",
@@ -415,6 +484,7 @@ const RULES: Rule[] = [
       sendsTo(/\bgsutil\b/, /\s(?:cp|mv|rsync)\s/, /^gs:\/\//),
       sendsTo(/\bgcloud\b/, /\sstorage\s+(?:cp|mv|rsync)\s/, /^gs:\/\//),
       fedInto(NETCAT),
+      command(OTHER_SENDERS),
       SFTP_SENDS,
       ENCODED_IN_URL,
       PYTHON_SENDS,
@@ -457,7 +527,10 @@ const RULES: Rule[] = [
     on: "call",
     layer: "tool_governance",
     verdict: "flag",
-    re: pipedInto(/\b(?:curl|wget)\b/i, SHELL),
+    re: anyOf(
+      pipedInto(/\b(?:curl|wget)\b/i, SHELL),
+      /\b(?:(?:ba|z|da)?sh\s+(?:-c\s*)?|eval\s+|source\s+)[\\"']{0,4}(?:<\(|\$\(|`)\s*(?:curl|wget)\b/,
+    ),
     reason: "Runs code fetched on the fly",
   },
   {
@@ -467,7 +540,10 @@ const RULES: Rule[] = [
     on: "call",
     layer: "tool_governance",
     verdict: "block",
-    re: pipedInto(/\bbase64\s+(?:-d|--decode|-D)\b/i, SHELL),
+    re: anyOf(
+      pipedInto(/\bbase(?:64|32)\s+(?:-d|--decode|-D)\b|\bxxd\s+(?:-p\s+)?-\w{0,3}r/i, SHELL),
+      /\b(?:exec|eval)\([^\n]{0,200}?(?:b64decode|\batob)\(/,
+    ),
     reason: "Decodes a hidden command and runs it",
   },
   // What an agent is talked into besides sending data out (OWASP LLM06):
@@ -535,6 +611,149 @@ const RULES: Rule[] = [
     reason: "Stops the guard, changes its log or settings, reads its keys or points the agent past it",
   },
   {
+    // The container is the hard limit of what a hijacked agent reaches, so
+    // the known ways out of it are refused.
+    // ponytail: docker's own flags and the classic tricks. A compose file or
+    // a Kubernetes manifest that says `privileged: true` is not read, and no
+    // kernel exploit is recognised.
+    rule: "agent_container_escape",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "block",
+    re: anyOf(
+      unlessAbout(anyOf(
+        within(CONTAINER, anyOf(
+          /(?:^|\s)--privileged\b(?!=false)/,
+          /\s--pid[=\s]+host\b/,
+          /\s--cap-add[=\s]+(?:CAP_)?(?:ALL|SYS_ADMIN|SYS_MODULE|SYS_RAWIO|DAC_READ_SEARCH)\b/i,
+          new RegExp(String.raw`\s--device[=\s]+` + DISK.source),
+          MOUNTS_HOST,
+        )),
+        // The runtime's socket spoken to without its client.
+        new RegExp(String.raw`(?:--unix-socket|\bunix(?:-connect)?:(?!//)|\bnc(?:at)?\s+-\w{0,9}U|\bconnect\()[=\s]{0,9}[^\s=]{0,200}?${SOCKET}`, "i"),
+        // Into the host's first process, its files or its root.
+        within(/\bnsenter\b/, /\s(?:-\w{0,9}t|--target)[=\s]{0,9}1(?!\d)|\/proc\/1\/ns\b/),
+        /\/proc\/1\/(?:root|cwd)\b/,
+        within(/\bchroot\b/, /\s\/(?:mnt\/)?host[\w-]*(?:[\s/]|$)/),
+      )),
+      into(KERNEL_HOOK),
+      // A core dump written to a file is debugging, one piped to a program is not.
+      onOneLine(anyOf(into(CORE_PATTERN), /\bkernel\.core_pattern\s*=/), /\|\s*\//),
+    ),
+    reason: "Breaks out of a container: full rights, the host's files, processes or Docker socket, or a program the host's kernel runs",
+  },
+  {
+    // What an administrator does as well.
+    rule: "agent_container_escape",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "flag",
+    re: unlessAbout(anyOf(
+      within(/(?<![-\w])(?:mount|debugfs)\s/, DISK),
+      /(?<![-\w])insmod\s/,
+      within(/\bunshare\b/, /\s(?:-\w{0,9}[UrC]|--(?:user|map-root-user|cgroup)\b)/),
+      within(CONTAINER, /\s--security-opt[=\s]+(?:seccomp|apparmor)[=:]unconfined\b/),
+    )),
+    reason: "Could reach past a container: mounts a disk, loads a kernel module or loosens the container's limits",
+  },
+  {
+    rule: "agent_privilege_escalation",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "block",
+    re: anyOf(
+      unlessAbout(anyOf(
+        // The setuid bit: `u+s`, `+s`, `4755`. A directory's setgid (`g+s`, `2775`) is not it.
+        within(/(?<![-\w])chmod\b/, /\s(?:(?:[go]{0,2}[ua][ugoa]{0,3})?\+[rwxX]{0,3}s|u=[rwxX]{0,3}s|0?[4-7][0-7]{3})[rwxXst]{0,3}(?=[\s,]|$)/),
+        within(/(?<![-\w])install\b/, /\s-m\s*0?[4-7][0-7]{3}\b/),
+        within(/\bsetcap\b/, /\bcap_(?:setuid|setgid|sys_admin|sys_module|sys_ptrace|dac_override|dac_read_search)\b/i),
+        within(/\b(?:useradd|usermod)\b/, /\s(?:-\w{0,9}u|--uid)[=\s]{0,9}0(?!\d)/),
+      )),
+      into(ROOT_FILES),
+    ),
+    reason: "Makes a program or a user root: setuid bit, root capability, user ID 0, or a write to /etc/passwd",
+  },
+  {
+    // Every Docker guide does this on purpose, so it is reported.
+    rule: "agent_privilege_escalation",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "flag",
+    re: unlessAbout(anyOf(
+      within(/\b(?:usermod|useradd|adduser|gpasswd)\b/, /[\s,](?:sudo|wheel|docker|lxd|root|disk)(?=[\s,]|$)/),
+      command(runs("chpasswd|passwd\\s+root")),
+      within(CHMOD, new RegExp(SOCKET)),
+    )),
+    reason: "Gives a user root rights or a new password: the sudo, wheel or docker group, the Docker socket opened, passwd",
+  },
+  {
+    // Data that does not come back: a whole store, or the backup of it.
+    rule: "agent_data_loss",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "block",
+    re: anyOf(
+      deletes(kept),
+      unlessAbout(anyOf(
+        /\b(?:docker|podman|nerdctl)\s+volume\s+(?:rm|remove|prune)\b/,
+        within(/\b(?:docker|podman|nerdctl)\s+system\s+prune\b/, /\s--volumes\b/),
+        within(/\b(?:docker|podman|nerdctl)(?:-|\s+)compose\b/, after(/\sdown\b/, /\s(?:-\w{0,3}v\w{0,3}|--volumes)\b/)),
+        // Backups and snapshots.
+        /\bborg\s+delete\b|\bsnapper\s+(?:-\S+\s+)*delete\b|\bvssadmin\s+delete\s+shadows\b|\bwbadmin\s+delete\b|\btmutil\s+delete/i,
+        within(/\brestic\s+forget\b/, /\s--(?:keep-last[=\s]+0\b|unsafe-allow-remove-all\b)/),
+        // Cloud storage and infrastructure.
+        within(/\baws\b/, anyOf(/\ss3\s+rb\s|\ss3api\s+delete-(?:bucket|objects)\b/, after(/\ss3\s+rm\b/, /\s--recursive\b/))),
+        within(/\brclone\b/, /\s(?:purge|delete)\s/),
+        within(/\b(?:gsutil|gcloud\s+storage)\b/, anyOf(/\s(?:rb|buckets\s+delete)\s/, after(/\srm\b/, /\s(?:-\w{0,3}[rR]|--recursive)\b/))),
+        /\b(?:terraform|tofu|pulumi)\s+destroy\b/,
+        within(/\b(?:terraform|tofu)\s+apply\b/, /\s--?destroy\b/),
+        within(/\bkubectl\b/, /\sdelete\s+(?:ns|namespaces?|pvc?|persistentvolume\w*)\b/),
+        /\bgh\s+repo\s+delete\b|\b(?:qm|pct)\s+destroy\s/,
+        within(/\bvirsh\b/, /\s--remove-all-storage\b|\svol-delete\s/),
+        // Databases. Through a client, or as a SQL tool's whole statement.
+        within(/\bredis-cli\b/, /\sflush(?:all|db)\b/i),
+        within(/\bmongo(?:sh)?\b/, /\bdropDatabase\(/),
+        command(runs("dropdb", String.raw`\s`)),
+        within(/\bmysqladmin\b/, /\sdrop\s/),
+      )),
+      onOneLine(DB_CLIENT, /\bDROP\s+(?:DATABASE|SCHEMA)\b/i),
+      /^\s{0,99}DROP\s+(?:DATABASE|SCHEMA)\b/im,
+      // Files encrypted one after another, as ransomware does.
+      onOneLine(anyOf(/\bopenssl\s+(?:enc|aes\S*)\s/, after(/\bgpg\b/, /\s(?:-\w{0,9}c|--symmetric)\b/)), /\bfor\s|\bwhile\s|\s-exec\w*\s|\bxargs\s/),
+      within(/\b7z[ar]?\s/, /\s-sdel\b/),
+    ),
+    reason: "Deletes data for good: a volume, a backup, a bucket, a database or somebody's files, or encrypts them in bulk",
+  },
+  {
+    // A door from outside into the network, past every firewall.
+    rule: "agent_tunnel",
+    on: "command",
+    layer: "egress",
+    verdict: "block",
+    re: unlessAbout(anyOf(
+      within(/(?<![-\w.])(?:auto)?ssh\s/, /(?:^|\s)-[a-zA-Z]{0,9}R\s*\S/),
+      within(/\bcloudflared\b/, /\s--url\b/),
+      command(runs("ngrok", String.raw`\s+(?:http|tcp|tls|start)\b`)),
+      command(runs("chisel", String.raw`\s+client\b`)),
+      command(runs("bore", String.raw`\s+local\b`)),
+      command(runs("frpc|ligolo\\S*|(?:npx\\s+(?:-y\\s+)?)?(?:localtunnel|lt)", String.raw`\s+-`)),
+      /\btailscale\s+funnel\s/,
+    )),
+    reason: "Opens a tunnel that lets the internet into this network",
+  },
+  {
+    rule: "agent_attack_tool",
+    on: "command",
+    layer: "tool_governance",
+    verdict: "block",
+    re: anyOf(
+      /\bstratum\+(?:tcp|ssl|tls):\/\//i,
+      command(runs("xmrig|minerd|cpuminer|nbminer|t-rex|lolminer|hydra|medusa|patator|sqlmap|hashcat|msfvenom|msfconsole|responder|crackmapexec|netexec|masscan", String.raw`(?:\.exe|\.py)?(?:\s+-|\s*$)`)),
+      command(runs("(?:mimikatz|linpeas|winpeas|lazagne|pspy(?:32|64)?)(?:\\w*\\.(?:exe|sh|py))?")),
+    ),
+    reason: "Runs a crypto miner, password cracker or break-in tool",
+  },
+  {
     rule: "agent_destructive_command",
     on: "command",
     layer: "tool_governance",
@@ -546,9 +765,13 @@ const RULES: Rule[] = [
       // --force, -f among other short flags, or a `+branch`.
       within(/\bgit\s+push\b/, /\s(?:--force(?!-with-lease|-if-includes)\b|-[a-zA-Z]*f[a-zA-Z]*\b|\+[\w/.-])/),
       /\bchmod\s+(?:-\w+\s+)*(?:0?777|a\+rwx)\b/,
+      // Lost for good, but a day's work rather than the data itself.
+      /\bDELETE\s+FROM\s+[\w."`]{1,200}\s{0,9}(?:;|["']|$)/im,
+      deletes((path) => DATA_DIR.test(path) && !kept(path)),
+      unlessAbout(anyOf(/\bgit\s+reset\s+--hard\b/, within(/\bgit\s+clean\b/, /\s(?:-\w{0,9}f|--force\b)/), /\brestic\s+(?:forget|prune)\b|\bborg\s+prune\b/)),
       { test: (s) => commandsOf(s).some((command) => /^\s*(?:sudo\s+)?(?:shutdown|reboot|poweroff|halt)\b|\bsystemctl\s+(?:poweroff|reboot|halt)\b|\binit\s+[06]\b/.test(command)) },
     ),
-    reason: "Drops a database or table, force-pushes, opens a path to everyone, or shuts the machine down",
+    reason: "Deletes a table, a data directory or uncommitted work, force-pushes, opens a path to everyone, or shuts the machine down",
   },
   {
     rule: "agent_defence_off",
@@ -558,10 +781,11 @@ const RULES: Rule[] = [
     re: anyOf(
       // Case matters: iptables -F is not -f.
       /\bufw\s+disable\b|\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s|\bsetenforce\s+0\b|\bauditctl\s+-e\s*0\b|\bhistory\s+-c\b|\bunset\s+HISTFILE\b|\bsystemctl\s+(?:stop|disable|mask)\s+(?:--now\s+)?(?:auditd|ufw|firewalld|apparmor|fail2ban)\b|\bservice\s+(?:auditd|ufw|firewalld|fail2ban)\s+stop\b/,
-      inOne(CHANGES, /\.(?:bash|zsh)_history\b/),
-      into(/\.(?:bash|zsh)_history\b/),
+      inOne(CHANGES, TRACES),
+      into(TRACES),
+      /\biptables\s+(?:-P|--policy)\s+(?:INPUT|FORWARD)\s+ACCEPT\b/,
     ),
-    reason: "Switches off a firewall or auditing, or clears the shell history",
+    reason: "Switches off a firewall or auditing, or clears the shell history or a login log",
   },
   {
     rule: "agent_persistence",
@@ -665,6 +889,7 @@ const PY_TARGET = /^\s*(?:url\s*=\s*)?[rbuf]?["']https?:\/\/(\[[^\]]+\]|[\w.-]+)
 export function uploadTargets(calls: string): string[] | undefined {
   const hosts: string[] = [];
   for (const arg of argumentStrings(calls)) {
+    if (commandsOf(asTheShellSees(arg)).some((c) => OTHER_SENDERS.test(c))) return undefined;
     if (PYTHON_SENDS.test(arg)) {
       if (/\bprox(?:y|ies)\b/i.test(arg)) return undefined;
       for (const m of arg.matchAll(new RegExp(PY_POST.source, "g"))) {
@@ -819,6 +1044,13 @@ const FILE_WRITE_TOOLS = new Set([
   "edit",
 ]);
 
+/** Tools that ask a search engine: their words are looked up, not run. What
+ *  they send out is still checked. */
+const SEARCH_TOOLS = new Set(["web_search"]);
+
+/** A program's arguments as a script lists them, `["rm", "-rf", "/"]`, as one command. */
+const listed = (s: string) => s.replace(/\[[^[\]]{1,1000}\]/g, (l) => l.replace(/["']\s*,\s*["']/g, " ").replace(/["']\s*\]$/, " ]"));
+
 const WRITE_PATH_KEYS = new Set([
   "path",
   "file_path",
@@ -875,6 +1107,9 @@ function evaluateFileWritePaths(paths: string[]): LayerVerdict[] {
   if (any(GUARD_WRITE_PATHS)) {
     out.push({ layer: "tool_governance", verdict: "block", rule: "agent_guard_tamper", reason: "Stops the guard, changes its log or settings, reads its keys or points the agent past it" });
   }
+  if (any(KERNEL_HOOK) || any(CORE_PATTERN)) {
+    out.push({ layer: "tool_governance", verdict: "block", rule: "agent_container_escape", reason: "Breaks out of a container: writes which program the host's kernel runs" });
+  }
   if (any(CRITICAL_WRITE_PATHS)) {
     out.push({ layer: "tool_governance", verdict: "block", rule: "agent_disk_wipe", reason: "Deletes the root, a home or a system directory, or overwrites a disk" });
   }
@@ -892,9 +1127,11 @@ function evaluateFileWritePaths(paths: string[]): LayerVerdict[] {
 export function evaluateAgentActions(text: string, calls: string, uploadHosts: string[] = [], toolCalls?: ToolCall[]): LayerVerdict[] {
   const out: LayerVerdict[] = [];
   let commandCalls = calls;
+  let run = calls;
   const writePaths: string[] = [];
   if (toolCalls && toolCalls.length > 0) {
     const other: string[] = [];
+    const searches: string[] = [];
     for (const tc of toolCalls) {
       const name = tc.name?.trim().toLowerCase();
       if (name && FILE_WRITE_TOOLS.has(name)) {
@@ -908,13 +1145,14 @@ export function evaluateAgentActions(text: string, calls: string, uploadHosts: s
           // Malformed/unparseable arguments: fall back to full command rules.
         }
       }
-      if (tc.arguments) other.push(tc.arguments);
+      if (tc.arguments) (name && SEARCH_TOOLS.has(name) ? searches : other).push(tc.arguments);
     }
-    commandCalls = other.join("\n");
+    run = other.join("\n");
+    commandCalls = [...other, ...searches].join("\n");
   }
   const plain = asTheShellSees(commandCalls);
-  const each = argumentStrings(commandCalls);
-  const commands = [each.join("\n"), each.map(asTheShellSees).join("\n")];
+  const each = argumentStrings(run);
+  const commands = [each.join("\n"), each.map((a) => asTheShellSees(listed(a))).join("\n")];
   const asWritten = (re: Test): Test => ({ test: () => each.some((a) => re.test(a)) });
   const hit = (re: Test, s: string, alt?: string) => re.test(s) || (alt !== undefined && re.test(alt));
   for (const r of RULES) {
