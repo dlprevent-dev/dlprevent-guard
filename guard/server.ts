@@ -945,6 +945,9 @@ export interface Upstream {
    *  one, so it cannot go around the guard with it either. Unset: the
    *  agent's key passes through. */
   key?: string;
+  /** What the agent must send as its key to use this route. Without it,
+   *  whoever reaches the guard uses the route, its key and its profile. */
+  token?: string;
 }
 
 export interface Config {
@@ -992,12 +995,37 @@ const overLimit = (rule: string, reason: string): LayerVerdict => ({ layer: "pat
 const allowed = (model: string | undefined, list: string[]) =>
   model !== undefined && list.some((m) => (m.endsWith("*") ? model.startsWith(m.slice(0, -1)) : model === m));
 
+/** A provider with the key the guard sets and the token it asks for. Throws on
+ *  a token that would not protect anything. */
+export function upstreamOf(url: string, env: { [k: string]: string | undefined }, keyName: string, tokenName: string): Upstream {
+  const key = env[keyName] || undefined;
+  const token = env[tokenName] || undefined;
+  if (!token) return key ? { url, key } : { url };
+  // It goes out as the provider's key if there is none to put in its place.
+  if (!key) throw new Error(`${tokenName} needs ${keyName}: the guard must have the provider's key to set instead of the token`);
+  if (!/^[\x21-\x7e]{20,}$/.test(token)) throw new Error(`${tokenName} must be at least 20 characters without spaces, e.g. from: openssl rand -hex 24`);
+  if (token === key) throw new Error(`${tokenName} is the same as ${keyName}: the agent would hold the provider's key`);
+  return { url, key, token };
+}
+
+const sha256 = async (s: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+
+/** Whether a request carries the route's token, as its SDK sends a key.
+ *  Compared as hashes: how long that takes says nothing about the token. */
+async function admitted(headers: Headers, token: string): Promise<boolean> {
+  const sent = [headers.get("authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1], headers.get("x-api-key")];
+  const want = String(await sha256(token));
+  for (const s of sent) if (s && String(await sha256(s)) === want) return true;
+  return false;
+}
+
 /** Names that would shadow a path of the APIs themselves. */
 const RESERVED = ["v1", "api", "healthz", "props", "version", "chat", "messages", "models"];
 
 /**
  * `GUARD_UPSTREAMS=deepseek=https://api.deepseek.com,openrouter=https://openrouter.ai/api`,
- * each key in `GUARD_KEY_<NAME>` (upper case, `-` as `_`). Throws on a line
+ * each key in `GUARD_KEY_<NAME>` (upper case, `-` as `_`), each token in
+ * `GUARD_TOKEN_<NAME>`. Throws on a line
  * that cannot be meant: a typo here would send a provider's traffic to the
  * wrong place, and the guard should refuse to start rather than guess.
  */
@@ -1016,19 +1044,22 @@ export function parseUpstreams(line: string | undefined, env: { [k: string]: str
     const variable = `GUARD_KEY_${name.toUpperCase().replace(/-/g, "_")}`;
     const twin = Object.keys(out).find((n) => `GUARD_KEY_${n.toUpperCase().replace(/-/g, "_")}` === variable);
     if (twin) throw new Error(`GUARD_UPSTREAMS: "${twin}" and "${name}" would share ${variable}; name them apart`);
-    const key = env[variable];
-    out[name] = key ? { url, key } : { url };
+    out[name] = upstreamOf(url, env, variable, variable.replace("KEY", "TOKEN"));
   }
+  // A misspelt one would leave its route open with nobody the wiser.
+  const known = Object.keys(out).map((n) => `GUARD_TOKEN_${n.toUpperCase().replace(/-/g, "_")}`);
+  const stray = Object.keys(env).find((k) => k.startsWith("GUARD_TOKEN") && env[k] && !known.includes(k));
+  if (stray) throw new Error(`${stray}: no such route in GUARD_UPSTREAMS (the default provider's is GUARD_UPSTREAM_TOKEN)`);
   return out;
 }
 
 /** Where a request goes: the route its first path segment names, with that
  *  segment taken off, or the default provider with the path as it came. */
-export function route(cfg: Config, pathname: string): { name?: string; url: string; key?: string; path: string } | undefined {
+export function route(cfg: Config, pathname: string): (Upstream & { name?: string; path: string }) | undefined {
   const m = pathname.match(/^\/([^/]+)(\/.*)?$/);
   const r = m ? cfg.routes[m[1]] : undefined;
-  if (m && r) return { name: m[1], url: r.url, key: r.key, path: m[2] ?? "/" };
-  if (cfg.fallback) return { name: undefined, url: cfg.fallback.url, key: cfg.fallback.key, path: pathname };
+  if (m && r) return { ...r, name: m[1], path: m[2] ?? "/" };
+  if (cfg.fallback) return { ...cfg.fallback, name: undefined, path: pathname };
   return undefined;
 }
 
@@ -1118,6 +1149,8 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
   // starves another.
   let minute = 0;
   let used = 0;
+  /** By route, the last minute in which a request without its token was reported. */
+  const strangers = new Map<string, number>();
   // A log that cannot be written must not decide what is refused.
   const write = async (r: Record) => {
     try {
@@ -1143,6 +1176,21 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
     headers.delete("host");
     headers.delete("content-length");
     const anthropic = to.path.endsWith("/messages");
+    if (to.token) {
+      if (!await admitted(req.headers, to.token)) {
+        // Once a minute, as over the rate: an agent retrying would fill the log.
+        const now = Math.floor(Date.now() / 60_000);
+        const where = to.name ?? "";
+        if (strangers.get(where) !== now) {
+          strangers.set(where, now);
+          await write(record({ direction: "input", text: "" }, "block", [overLimit("route_token_wrong", "A request without the token of the route it asked for")], true, undefined, to.name));
+        }
+        return unauthorized(anthropic);
+      }
+      // Neither header may carry the token on to the provider.
+      headers.delete("authorization");
+      headers.delete("x-api-key");
+    }
     if (to.key) {
       headers.set("authorization", `Bearer ${to.key}`);
       if (anthropic) headers.set("x-api-key", to.key);
@@ -1403,6 +1451,15 @@ function relay(resp: Response, body?: BodyInit | null): Response {
   return new Response(body === undefined ? resp.body : body, { status: resp.status, statusText: resp.statusText, headers });
 }
 
+/** Without the route's token. A 401 is what an SDK does not try again. */
+function unauthorized(anthropic: boolean): Response {
+  const message = "dlprevent-guard: this route needs its own token as the API key (GUARD_TOKEN_<NAME>)";
+  const body = anthropic
+    ? { type: "error", error: { type: "authentication_error", message } }
+    : { error: { message, type: "guard_unauthorized", code: "invalid_api_key" } };
+  return Response.json(body, { status: 401 });
+}
+
 /** Over `GUARD_RATE`: the agent's SDK waits and tries again. */
 function limited(anthropic: boolean, seconds: number): Response {
   const message = "dlprevent-guard: too many requests in this minute";
@@ -1436,14 +1493,17 @@ async function loadSettings(path: string | undefined): Promise<GuardSettings> {
 
 if (import.meta.main) {
   let routes: { [name: string]: Upstream };
+  let fallback: Upstream | undefined;
   try {
-    routes = parseUpstreams(Deno.env.get("GUARD_UPSTREAMS"), Deno.env.toObject());
+    const env = Deno.env.toObject();
+    routes = parseUpstreams(env.GUARD_UPSTREAMS, env);
+    const single = env.GUARD_UPSTREAM?.replace(/\/+$/, "");
+    if (single) fallback = upstreamOf(single, env, "GUARD_UPSTREAM_KEY", "GUARD_UPSTREAM_TOKEN");
+    else if (env.GUARD_UPSTREAM_TOKEN) throw new Error("GUARD_UPSTREAM_TOKEN: there is no GUARD_UPSTREAM it could be for");
   } catch (e) {
     console.error(e instanceof Error ? e.message : e);
     Deno.exit(1);
   }
-  const single = Deno.env.get("GUARD_UPSTREAM")?.replace(/\/+$/, "");
-  const fallback: Upstream | undefined = single ? { url: single, key: Deno.env.get("GUARD_UPSTREAM_KEY") || undefined } : undefined;
   if (!fallback && Object.keys(routes).length === 0) {
     console.error("no provider: set GUARD_UPSTREAM (one provider, e.g. https://api.deepseek.com) or GUARD_UPSTREAMS (name=url,…)");
     Deno.exit(1);
@@ -1491,7 +1551,7 @@ if (import.meta.main) {
   // Whoever reaches the guard spends the provider key it carries. The
   // container sets 0.0.0.0 and publishes the port on 127.0.0.1 only.
   const hostname = Deno.env.get("GUARD_HOST") ?? "127.0.0.1";
-  const keyOf = (u: Upstream) => (u.key ? "key set by the guard" : "key from the agent");
+  const keyOf = (u: Upstream) => (u.token ? "key set by the guard, token asked" : u.key ? "key set by the guard" : "key from the agent");
   console.log(`dlprevent-guard on ${hostname}:${port}, mode ${mode}${cfg.trustUser ? ", user trusted" : ""}, log ${cfg.log}`);
   const under = (route: string) => (byRoute[route] ? `, profile ${byRoute[route].profile}, mode ${byRoute[route].mode}` : "");
   if (fallback) console.log(`  /v1/…  -> ${fallback.url}, ${keyOf(fallback)}${under("")}`);
@@ -1499,6 +1559,11 @@ if (import.meta.main) {
   if (cfg.settings.report_only_rules?.length) console.log(`  only reported: ${cfg.settings.report_only_rules.join(", ")}`);
   if (models.length) console.log(`  models: ${models.join(", ")}`);
   if (limits.maxTokens || limits.perMinute) console.log(`  at most ${limits.maxTokens ?? "any"} tokens an answer, ${limits.perMinute ?? "any"} requests a minute`);
+  // With one route locked, an open one beside it is the way in.
+  const open = [...(fallback ? [["/v1/…", fallback] as const] : []), ...Object.entries(routes)].filter(([, u]) => u.key && !u.token).map(([n]) => n);
+  if (open.length && [fallback, ...Object.values(routes)].some((u) => u?.token)) {
+    console.log(`  WARNING: ${open.join(", ")} asks for no token: whoever reaches the guard uses its key and its profile`);
+  }
   const handle = profiled(cfg, byRoute, write);
   // One line per request: whether the agent goes through the guard at all
   // is the first thing anyone asks, and findings alone cannot answer it.
