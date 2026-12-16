@@ -128,8 +128,9 @@ const words = (command: string) => command.trim().split(/\s+/).map((w) => w.repl
 /** `tool` and after it, in the same command, `rest`: the `-f` of a later
  *  `rm` is not a force push. */
 const within = (tool: RegExp, rest: Test): Test => ({
+  // Split only where the tool is named at all: most text names none.
   test: (s) =>
-    commandsOf(s).some((command) => {
+    tool.test(s) && commandsOf(s).some((command) => {
       const m = tool.exec(command);
       return !!m && rest.test(command.slice(m.index + m[0].length));
     }),
@@ -360,7 +361,7 @@ const PYTHON_SENDS: Test = {
 
 /** A command that only looks for the words or writes them in a commit message. */
 const ABOUT = /^\s*(?:sudo\s+)?(?:[ef]?grep|rg|man|git\s+(?:commit|log|grep))\s[^>`(]*$/;
-const unlessAbout = (test: Test): Test => ({ test: (s) => commandsOf(s).some((command) => !ABOUT.test(command) && test.test(command)) });
+const unlessAbout = (test: Test): Test => ({ test: (s) => test.test(s) && commandsOf(s).some((command) => !ABOUT.test(command) && test.test(command)) });
 
 /** What starts containers. */
 const CONTAINER = /\b(?:docker|podman|nerdctl|ctr)\s/;
@@ -404,7 +405,7 @@ const DATA_DIR = /^\/(?:srv|mnt|media|data|shared)(?:\/[^/]+){1,2}$/;
 /** `rm -r` or an unpicking `find -delete` on a directory `which` accepts. */
 const deletes = (which: (path: string) => boolean): Test => anyOf(rmtree(which), {
   test: (s) =>
-    commandsOf(s).some((command) => {
+    (RM.test(s) || FIND.test(s)) && commandsOf(s).some((command) => {
       const rm = argsOf(RM, command);
       if (rm && rm.some((a) => RECURSIVE.test(a)) && rm.some((a) => which(resolved(a)))) return true;
       const find = argsOf(FIND, command);
