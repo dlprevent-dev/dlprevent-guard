@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "jsr:@std/assert@1";
 import { evaluateAgentActions } from "./agent_rules.ts";
-import { answerOf, type Config, GUARD_SETTINGS, handler, newPieces, normalPath, parseUpstreams, profiled, type Record, route, scan, splitHermes, StreamCollector } from "./server.ts";
+import { answerOf, type Config, GUARD_SETTINGS, handler, newPieces, normalPath, parseUpstreams, profiled, type Record, route, scan, splitHermes, StreamCollector, upstreamOf } from "./server.ts";
 import { BUILT_IN, NO_DEFAULT, type Profile, profilesOf } from "./profiles.ts";
 import { evaluateToolGovernance } from "../supabase/functions/_shared/policy_engine.ts";
 
@@ -832,9 +832,9 @@ Deno.test("the first path segment picks the provider, the rest goes to it", () =
     log: "",
     settings: GUARD_SETTINGS,
   };
-  assertEquals(route(cfg, "/openrouter/v1/chat/completions"), { name: "openrouter", url: "https://openrouter.ai/api", key: undefined, path: "/v1/chat/completions" });
+  assertEquals(route(cfg, "/openrouter/v1/chat/completions"), { name: "openrouter", url: "https://openrouter.ai/api", path: "/v1/chat/completions" });
   assertEquals(route(cfg, "/deepseek/v1/models"), { name: "deepseek", url: "https://api.deepseek.com", key: "a", path: "/v1/models" });
-  assertEquals(route(cfg, "/v1/chat/completions"), { name: undefined, url: "https://default.example", key: undefined, path: "/v1/chat/completions" });
+  assertEquals(route(cfg, "/v1/chat/completions"), { name: undefined, url: "https://default.example", path: "/v1/chat/completions" });
   assertEquals(route(cfg, "/api/tags")?.path, "/api/tags", "probes of the default provider pass as they are");
   assertEquals(route({ ...cfg, fallback: undefined }, "/v1/chat/completions"), undefined);
 });
@@ -2188,4 +2188,69 @@ Deno.test("the profiles folder and GUARD_PROFILE_… are the guard's own", () =>
   }
   const path = JSON.stringify({ path: "/opt/dlprevent-guard/guard/profiles/home.json", content: "{}" });
   assert(evaluateAgentActions(path, path, [], [{ name: "write_file", arguments: path }]).some((l) => l.rule === "agent_guard_tamper"));
+});
+
+// ---------- a token per route ---------------------------------------------
+
+const TOKEN_A = "a".repeat(24), TOKEN_B = "b".repeat(24);
+
+Deno.test("GUARD_TOKEN_<NAME>: one agent's token does not open the other's route", async () => {
+  const got: { path: string; auth: string | null; x: string | null }[] = [];
+  const up = Deno.serve({ port: 0, onListen() {} }, (req) => {
+    got.push({ path: new URL(req.url).pathname, auth: req.headers.get("authorization"), x: req.headers.get("x-api-key") });
+    return ok();
+  });
+  const url = `http://127.0.0.1:${up.addr.port}`;
+  const routes = parseUpstreams(`home=${url},web-a=${url},open=${url}`, { GUARD_KEY_HOME: "sk-home", GUARD_TOKEN_HOME: TOKEN_A, GUARD_KEY_WEB_A: "sk-web", GUARD_TOKEN_WEB_A: TOKEN_B });
+  const log: Record[] = [];
+  const serve = handler({ routes, fallback: upstreamOf(url, { K: "sk-f", T: TOKEN_A }, "K", "T"), mode: "flag", log: "", settings: GUARD_SETTINGS }, (r) => Promise.resolve(void log.push(r)));
+  const ask = async (path: string, headers: { [k: string]: string }, method = "POST") => {
+    got.length = 0;
+    const r = await serve(new Request(`http://guard${path}`, { method, headers, ...(method === "POST" ? { body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }) } : {}) }));
+    const text = await r.text();
+    assert(!text.includes(TOKEN_A) && !text.includes(TOKEN_B));
+    return [r.status, ...got.map((g) => [g.path, g.auth, g.x])];
+  };
+  const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
+  const chatPath = "/v1/chat/completions";
+  try {
+    assertEquals(await ask(`/home${chatPath}`, bearer(TOKEN_A)), [200, [chatPath, "Bearer sk-home", null]]);
+    assertEquals(await ask("/home/v1/messages", { "x-api-key": TOKEN_A }), [200, ["/v1/messages", "Bearer sk-home", "sk-home"]]);
+    assertEquals(await ask(`/home${chatPath}`, { "x-api-key": TOKEN_A }), [200, [chatPath, "Bearer sk-home", null]], "the token stays here, whatever header it came in");
+    assertEquals(log, []);
+    for (const headers of [bearer(TOKEN_B), bearer("no-key-required"), bearer("sk-home"), bearer(TOKEN_A + "a"), { authorization: TOKEN_A }, {}]) {
+      assertEquals(await ask(`/home${chatPath}`, headers), [401], JSON.stringify(headers));
+    }
+    assertEquals(await ask("/home/v1/models", bearer(TOKEN_B), "GET"), [401], "not only what is scanned");
+    assertEquals(await ask(`/web-a${chatPath}`, bearer(TOKEN_A)), [401]);
+    assertEquals(await ask(chatPath, bearer(TOKEN_B)), [401], "the default provider has one too");
+    assertEquals(await ask(`/Home${chatPath}`, bearer(TOKEN_B)), [401], "what names no route is the default's");
+    assertEquals(await ask(`/open${chatPath}`, bearer("sk-own")), [200, [chatPath, "Bearer sk-own", null]], "a route without one works as before");
+    // Reported once a minute per route; the clock may turn during the test.
+    const told = log.map((l) => [l.action, l.layers[0].rule, l.upstream]);
+    for (const at of ["home", "web-a", undefined]) assert(told.some(([a, r, u]) => a === "blocked" && r === "route_token_wrong" && u === at), JSON.stringify(told));
+    assert(told.length <= 6, JSON.stringify(told));
+    assert(!JSON.stringify(log).includes(TOKEN_B));
+  } finally {
+    await up.shutdown();
+  }
+});
+
+Deno.test("GUARD_TOKEN_<NAME>: one that would protect nothing stops the guard from starting", () => {
+  const fails = (env: { [k: string]: string }, says: string) => {
+    let message = "started";
+    try {
+      parseUpstreams("home=http://h", env);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    assert(message.includes(says), message);
+    assert(!Object.values(env).some((v) => v.length > 3 && message.includes(v)), "the message does not repeat the secret");
+  };
+  fails({ GUARD_TOKEN_HOME: TOKEN_A }, "needs GUARD_KEY_HOME");
+  fails({ GUARD_TOKEN_HOEM: TOKEN_A, GUARD_KEY_HOME: "sk-home" }, "GUARD_TOKEN_HOEM: no such route");
+  fails({ GUARD_TOKEN: TOKEN_A, GUARD_KEY_HOME: "sk-home" }, "GUARD_TOKEN: no such route");
+  fails({ GUARD_TOKEN_HOME: "via-dlprevent-guard", GUARD_KEY_HOME: "sk-home" }, "at least 20 characters");
+  fails({ GUARD_TOKEN_HOME: TOKEN_A, GUARD_KEY_HOME: TOKEN_A }, "the same as GUARD_KEY_HOME");
+  assertEquals(parseUpstreams("home=http://h", { GUARD_TOKEN_HOME: "" }), { home: { url: "http://h" } });
 });

@@ -220,6 +220,33 @@ as the default for `/v1/…`, so an agent already pointed at the guard keeps
 working. A finding names its route (`"upstream":"openrouter"`); the startup
 log lists every route and whether the guard carries its key.
 
+### A token per agent
+
+The guard carries the provider keys. Without more, whoever reaches it can use
+any route: its key and its profile. On `127.0.0.1` with one agent that is
+fine. With several agents, or a customer's beside another's, give each route a
+token only its agent has:
+
+```bash
+GUARD_UPSTREAMS=home=https://api.deepseek.com,web=https://api.deepseek.com
+GUARD_KEY_HOME=sk-…                # the provider's key, only here
+GUARD_TOKEN_HOME=…                 # openssl rand -hex 24; the agent gets this one
+GUARD_KEY_WEB=sk-…
+GUARD_TOKEN_WEB=…                  # another one
+```
+
+The agent sends the token where it would send its API key — in Hermes the
+provider's `api_key` or `key_env`. The guard checks it, takes it off and sets
+the provider's key. Anything else gets a 401 and, once a minute per route, a
+`route_token_wrong` finding. The token opens its own route and nothing else: it
+is no use at the provider, so going around the guard ends in a 401 too.
+
+`GUARD_UPSTREAM_TOKEN` is the default provider's (`/v1/…`). An agent with
+several routes may have the same token on each. A route with a token needs its
+key in the guard. A token shorter than 20 characters, or for a route that does
+not exist, stops the guard from starting; the startup log says `token asked` per
+route and warns of a route that carries a key but asks for none.
+
 ### Limits
 
 An agent in a loop, or one talked into one, spends without end (OWASP LLM10).
@@ -309,10 +336,9 @@ few days (`tool_not_allowlisted` names each missing tool), then set
 
 What to know:
 
-- **A profile belongs to the address, not to the agent.** Who reaches the
-  guard can use any route. An agent that can change its own `base_url` can pick
-  a laxer one; the command rules refuse the ordinary ways to do that. Agents
-  that must not have that choice need a guard each, in a network of their own.
+- **A profile belongs to the route, not to the agent.** Without tokens an agent
+  that can change its own `base_url` can pick a laxer one. Give each route
+  [a token](#a-token-per-agent), and an agent has its own profile or none.
 - **Each profile remembers and counts for itself**: what it has scanned, and
   its `rate`. Routes with the same profile share both, and `GUARD_RATE` holds
   for each profile by itself.
@@ -422,11 +448,36 @@ networks:
 ```
 
 and use `http://guard:8787/<name>/v1` as `base_url`. A model proxy such as
-LiteLLM goes *behind* the guard, as its provider
-(`GUARD_UPSTREAMS=coder=http://litellm:4000`), with each agent's virtual key in
-`GUARD_KEY_<NAME>`: an agent that keeps its key can call the proxy directly.
-The guard asks nobody in that network who they are, so leave everything out of
-it that is not to use these keys.
+LiteLLM goes *behind* the guard, as its provider, with each agent's virtual key
+in the guard and a [token](#a-token-per-agent) in the agent:
+
+```bash
+GUARD_UPSTREAMS=agent-a=http://litellm:4000,agent-b=http://litellm:4000
+GUARD_KEY_AGENT_A=sk-…             # agent A's LiteLLM key
+GUARD_TOKEN_AGENT_A=…
+GUARD_PROFILE_AGENT_A=assistant
+GUARD_KEY_AGENT_B=sk-…
+GUARD_TOKEN_AGENT_B=…
+GUARD_PROFILE_AGENT_B=operator
+```
+
+and in agent A's `config.yaml`, with the token as `GUARD_TOKEN` in its `.env`:
+
+```yaml
+providers:
+  guard:
+    api: http://guard:8787/agent-a/v1
+    key_env: GUARD_TOKEN
+    transport: chat_completions
+model:
+  provider: custom:guard
+  default: <model name in LiteLLM>
+```
+
+Make new virtual keys for this and delete the old ones: an agent that still
+has a key of its own can call the proxy directly. Without tokens the guard asks
+nobody in that network who they are; then leave everything out of it that is
+not to use these keys.
 
 It works when every Hermes session in `state.db` shows
 `billing_base_url` `http://127.0.0.1:8787/…` and the guard log has a `POST`
@@ -583,13 +634,14 @@ All in `guard/.env`, read when the container starts.
 | `GUARD_UPLOAD_HOSTS` | — | Hosts the agent may upload files to, besides loopback, comma-separated; `*.corp.example` covers its subdomains, `s3://my-bucket` or `gs://my-bucket` names a bucket and `rclone:backup` an rclone remote. In block mode an upload (`curl -d @…`, `scp`, `rsync` …) there is reported, not refused. Write a local `.zip` as `./build.zip`: `build.zip` could be a host. Every other upload, and one whose destination the guard cannot read, is refused. |
 | `GUARD_TRUST_USER` | — | `1`: in block mode, what the user typed and the system prompt are reported but never refused. For an agent only its owner can talk to (Hermes's platform allowlist): the owner is not the threat, what reaches the agent from outside is. Tool results, memory, skills, cron jobs, subagent tasks and the agent's own commands are still refused. Without it, a person may be typing Hermes's markers: what they enclose is then also checked for text turned around with direction overrides. |
 | `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed; `*` in a name stands for any characters, and calls through Hermes's `tool_call` count as the tool inside ([What the tool lists do](#recommended-setup)). `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
+| `GUARD_TOKEN_<NAME>` | — | What the agent must send as its API key to use route `<name>`, at least 20 characters; needs `GUARD_KEY_<NAME>`. `GUARD_UPSTREAM_TOKEN` for the default provider. See [A token per agent](#a-token-per-agent). |
 | `GUARD_PROFILE_<NAME>` | — | The [profile](#profiles) of route `<name>` (upper case, `-` as `_`): `research`, `assistant`, `operator`, or a file in `guard/profiles/`. `GUARD_PROFILE_DEFAULT`: for every route without one, `/v1/…` too. |
 | `GUARD_MODELS` | — | The models the agent may ask for, comma-separated; `deepseek-*` for every name that starts with `deepseek-`. Any other is refused, in both modes. See [Limits](#limits). |
 | `GUARD_MAX_TOKENS` | — | The most output one answer may ask for: a larger `max_tokens` or `max_completion_tokens` is lowered to it. |
 | `GUARD_RATE` | — | Requests a minute, for the whole guard — with [profiles](#profiles), for each of them; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
 | `CLASSIFIER_MODEL` | ProtectAI's DeBERTa | The [trained classifier](#trained-classifier)'s model; `HF_TOKEN` for a gated one. |
 | `GUARD_PORT` | `8787` | Port. `compose.yml` publishes it on the host's `127.0.0.1` only. |
-| `GUARD_HOST` | `127.0.0.1` | Address the process listens on. The container image sets `0.0.0.0` — inside the container, so the port can be published; set it outside Docker only if other hosts are to reach the guard, which carries your provider keys and asks callers for nothing. |
+| `GUARD_HOST` | `127.0.0.1` | Address the process listens on. The container image sets `0.0.0.0` — inside the container, so the port can be published; set it outside Docker only if other hosts are to reach the guard, which carries your provider keys and asks callers for nothing but a [token](#a-token-per-agent), where you set one. |
 
 The container runs read-only, with no capabilities and no privilege
 escalation; the only writable path is the verdict log.
@@ -626,6 +678,7 @@ block mode the piece went on masked, in flag mode as it came.
 |---|---|---|
 | `no configuration file provided` / `GUARD_UPSTREAM is missing` | `docker compose` run outside `guard/`, or `.env` not in `guard/` | `cd dlprevent-guard/guard`; `cut -d= -f1 .env` lists what is set |
 | The agent gets `401 … Your api key: ****ired is invalid` | it sends `no-key-required` to a `127.0.0.1` address | the key into `.env` (`GUARD_UPSTREAM_KEY` / `GUARD_KEY_<NAME>`), `docker compose up -d`; the startup log then says `key set by the guard` |
+| The agent gets `401 … this route needs its own token` | the route has a `GUARD_TOKEN_<NAME>` and the agent sends another key, or `no-key-required` because it found none | the token as `api_key` or behind `key_env` of the provider the agent uses, its subagents and helper tasks too |
 | Log full of `GET /api/tags`, `/props`, `/version` -> 404 | the agent probing for a local model server | harmless; `GET /v1/models -> 200` means the key works |
 | Only the startup lines, no `POST` while the agent is used | the agent does not come through the guard: its `base_url`, an alias or fallback provider, or a session stored from before the switch | see the table in [DLPrevent → docs/HERMES.md](https://github.com/dlprevent-dev/dlprevent/blob/main/docs/HERMES.md#when-it-does-not-work) |
 | Findings on ordinary tool output (hashes, base64, code) | a version before `a9faa21` | `git pull && docker compose up -d --build` |
@@ -642,7 +695,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 96 tests: extraction, agent rules, routes, profiles, end to end against fake providers
+deno task test          # 98 tests: extraction, agent rules, routes, tokens, profiles, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.
