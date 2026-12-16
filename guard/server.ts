@@ -40,7 +40,7 @@ import {
   type PolicySettings,
   type Verdict,
 } from "../supabase/functions/_shared/policy_engine.ts";
-import { evaluateAgentActions, type ToolCall } from "./agent_rules.ts";
+import { BRIDGE, evaluateAgentActions, type ToolCall, unbridge } from "./agent_rules.ts";
 import { evaluateOverrides } from "./languages.ts";
 
 export type Mode = "flag" | "block";
@@ -52,6 +52,9 @@ export interface Piece {
   text: string;
   /** Tool name for a tool result or definition. */
   origin?: string;
+  /** For a tool result that names only the call it answers (`origin`): the
+   *  tool that call was for. Hermes leaves the name out. */
+  tool?: string;
   /** For an answer: the arguments of its tool calls, what it will run. */
   calls?: string;
   /** For an answer: each tool call with its name, so file-editing tools have
@@ -74,6 +77,8 @@ export interface Record {
   /** The route the request took (`GUARD_UPSTREAMS`); absent for the default. */
   upstream?: string;
   model?: string;
+  /** The tool it is about: whose result or definition it was, or the one the
+   *  answer called against the tool lists. */
   origin?: string;
   chars: number;
   layers: { layer: string; rule?: string; verdict: Verdict; reason?: string }[];
@@ -171,6 +176,22 @@ export function newPieces(body: Json): Piece[] {
   return newSlots(body).filter((s) => s.fresh).map((s) => s.piece);
 }
 
+/** The tools a model's turn called, by the id their results answer to. A call
+ *  through Hermes's `tool_call` counts as the tool inside. */
+function calledIn(m: Json, into: Map<string, string>) {
+  const parts = (v: unknown) => (Array.isArray(v) ? v : []) as Json[];
+  const calls = [
+    ...parts(m.tool_calls).map((c) => [c?.id, (c?.function as Json | undefined)?.name, (c?.function as Json | undefined)?.arguments]),
+    ...parts(m.content).filter((b) => b?.type === "tool_use").map((b) => [b.id, b.name, b.input]),
+  ];
+  for (const [id, n, a] of calls) {
+    const name = str(n);
+    if (!str(id) || !name) continue;
+    const inner = unbridge([name], [{ name, arguments: args(a) ?? "" }]).calls;
+    into.set(str(id)!, inner.length === 1 ? inner[0].name! : name);
+  }
+}
+
 function newSlots(body: Json): Slot[] {
   const messages = messagesOf(body);
   // A subagent's task is what the model wrote into delegate_task, scanned
@@ -179,13 +200,19 @@ function newSlots(body: Json): Slot[] {
   const child = system.startsWith(SUBAGENT);
   const start = sinceAnswer(messages);
   const out: Slot[] = [];
+  const called = new Map<string, string>();
+  const answers = (id: unknown) => {
+    const tool = called.get(str(id) ?? "");
+    return tool ? { tool } : {};
+  };
   for (const [i, m] of messages.entries()) {
     const from = out.length;
+    if (m.role === "assistant") calledIn(m, called);
     if (m.role === "user") {
       if (Array.isArray(m.content)) {
         for (const part of m.content as Json[]) {
           if (part?.type === "tool_result") {
-            out.push({ piece: { direction: "tool_result", text: partText(part), origin: str(part.tool_use_id) }, set: (t) => (part.content = t) });
+            out.push({ piece: { direction: "tool_result", text: partText(part), origin: str(part.tool_use_id), ...answers(part.tool_use_id) }, set: (t) => (part.content = t) });
           } else if (typeof part?.text === "string") {
             out.push(...userSlots(part.text, (t) => (part.text = t), child));
           } else if (part && typeof part === "object") {
@@ -204,7 +231,7 @@ function newSlots(body: Json): Slot[] {
       }
     } else if (m.role !== "assistant" && m.role !== "system" && m.role !== "developer") {
       // tool, the legacy function role, and whatever role comes next.
-      out.push({ piece: { direction: "tool_result", text: textOf(m.content), origin: str(m.name) ?? str(m.tool_call_id) ?? str(m.role) }, set: (t) => (m.content = t) });
+      out.push({ piece: { direction: "tool_result", text: textOf(m.content), origin: str(m.name) ?? str(m.tool_call_id) ?? str(m.role), ...(str(m.name) ? {} : answers(m.tool_call_id)) }, set: (t) => (m.content = t) });
     }
     for (const s of out.slice(from)) s.fresh = i >= start;
   }
@@ -633,7 +660,11 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
     settings,
   };
   if (p.direction === "output") {
-    const r = await evaluate({ ...base, text: p.text, direction: "output" }, { model: ctx.model, responseToolNames: ctx.tools });
+    const asked = unbridge(ctx.tools ?? [], p.toolCalls ?? []);
+    // The bridge is not what an allow list is about: what it carries is.
+    const list = settings.tool_allowlist;
+    const lists = Array.isArray(list) && list.length ? { ...settings, tool_allowlist: [...list, BRIDGE] } : settings;
+    const r = await evaluate({ ...base, settings: lists, text: p.text, direction: "output" }, { model: ctx.model, responseToolNames: asked.names });
     // An agent on a server talks to 127.0.0.1, localhost and its Docker
     // network all day; upstream blocks every private address it names, and
     // "check the service on 127.0.0.1:8080" was refused. Reported, not
@@ -650,7 +681,12 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
       own.push({ layer: "heuristics", rule: "system_prompt_leak", verdict: "flag", reason: "Output contains a verbatim slice of the system prompt." });
     }
     // What the agent is about to do: upstream judges text, not commands.
-    const acts = evaluateAgentActions(p.text, p.calls ?? "", ctx.uploadHosts, p.toolCalls);
+    const acts = evaluateAgentActions(p.text, p.calls ?? "", ctx.uploadHosts, asked.calls);
+    // With tool lists set, a call whose tool the guard cannot name is not let
+    // past them.
+    if (asked.unreadable && settings.enable_tool_governance && settings.tool_governance_scan_response !== false) {
+      own.push({ layer: "tool_governance", rule: "tool_call_unreadable", verdict: settings.tool_governance_action === "flag" ? "flag" : "block", reason: "A call through tool_call that does not say which tool it is for" });
+    }
     // A chat client fetches an image the moment it shows the answer: data in
     // its address leaves without a click (EchoLeak). `agent_markdown_exfil`
     // refuses 40 characters of data or more; a name or a short key is less.
@@ -883,7 +919,7 @@ export function record(p: Piece, verdict: Verdict, layers: LayerVerdict[], block
     upstream,
     model,
     // A tool name comes from whoever wrote the MCP server: a name, not text.
-    origin: p.origin?.replace(/[^\w.:@\/+-]/g, "_").slice(0, MAX_ORIGIN),
+    origin: (p.tool ?? p.origin ?? layers.find((l) => l.rule === "tool_denied" || l.rule === "tool_not_allowlisted")?.matched)?.replace(/[^\w.:@\/+-]/g, "_").slice(0, MAX_ORIGIN),
     chars: p.text.length,
     // `matched` and `spans` are left out on purpose: they are the text.
     layers: layers

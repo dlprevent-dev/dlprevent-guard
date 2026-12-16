@@ -2734,6 +2734,27 @@ export function evaluateCostGuard(
 
 function normToolName(s: string): string { return s.trim().toLowerCase(); }
 
+// dlprevent-guard: `*` in a list entry stands for any run of characters
+// (`mcp__github__*`). Without a RegExp: the model picks the name, and several
+// `.*` backtrack over a long one.
+function toolMatcher(list: string[]): { size: number; has: (name: string) => boolean } {
+  const all = list.map(normToolName).filter(Boolean);
+  const exact = new Set(all);
+  const globs = all.filter((e) => e.includes("*")).map((e) => e.split("*"));
+  const matches = (name: string, parts: string[]) => {
+    const first = parts[0], last = parts[parts.length - 1];
+    if (name.length < first.length + last.length || !name.startsWith(first) || !name.endsWith(last)) return false;
+    let at = first.length;
+    for (const part of parts.slice(1, -1)) {
+      const i = name.indexOf(part, at);
+      if (i < 0) return false;
+      at = i + part.length;
+    }
+    return at <= name.length - last.length;
+  };
+  return { size: exact.size, has: (name) => exact.has(name) || globs.some((g) => matches(name, g)) };
+}
+
 /**
  * Enforce an allow/deny list on real tool usage. `names` are tool function
  * names DECLARED in the request (input) or INVOKED by the model (output).
@@ -2746,8 +2767,8 @@ export function evaluateToolGovernance(
 ): LayerVerdict[] {
   const out: LayerVerdict[] = [];
   if (!Array.isArray(names) || names.length === 0) return out;
-  const allow = new Set(allowlist.map(normToolName).filter(Boolean));
-  const deny = new Set(denylist.map(normToolName).filter(Boolean));
+  const allow = toolMatcher(allowlist);
+  const deny = toolMatcher(denylist);
   const seen = new Set<string>();
   for (const raw of names) {
     if (typeof raw !== "string" || raw.trim().length === 0) continue;
