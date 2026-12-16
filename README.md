@@ -704,7 +704,7 @@ it, and is marked `hint:` in the container's log:
 
 | A hint | Still an alert |
 |---|---|
-| e-mail addresses, phone numbers, IP addresses | card and social security numbers, keys and tokens |
+| e-mail addresses, phone numbers, IP addresses | card and social security numbers, keys and tokens; an answer with three or more e-mail addresses or phone numbers |
 | links to the own network (`192.168.*`, `localhost`) | cloud metadata addresses |
 | an agent's own tool worded anew (Hermes: `delegate_task`) | an MCP server's tool changed (`mcp_…`) |
 | a page or file that tells its reader what to do, an ordinary image in it | an override phrase, an image address with a placeholder |
