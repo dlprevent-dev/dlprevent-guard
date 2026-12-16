@@ -1,0 +1,8 @@
+{
+  "extends": "assistant",
+  "mode": "block",
+  "tool_allowlist": ["cronjob_manage", "mcp__github__*"],
+  "tool_denylist": ["mcp__*__delete_*"],
+  "models": ["deepseek-*"],
+  "rate": 60
+}

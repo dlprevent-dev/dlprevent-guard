@@ -40,6 +40,7 @@ import {
   type PolicySettings,
   type Verdict,
 } from "../supabase/functions/_shared/policy_engine.ts";
+import { profilesOf } from "./profiles.ts";
 import { BRIDGE, evaluateAgentActions, type ToolCall, unbridge } from "./agent_rules.ts";
 import { evaluateOverrides } from "./languages.ts";
 
@@ -76,6 +77,8 @@ export interface Record {
   action: "forwarded" | "blocked";
   /** The route the request took (`GUARD_UPSTREAMS`); absent for the default. */
   upstream?: string;
+  /** The profile that judged it (`GUARD_PROFILE_<NAME>`), if the route has one. */
+  profile?: string;
   model?: string;
   /** The tool it is about: whose result or definition it was, or the one the
    *  answer called against the tool lists. */
@@ -953,6 +956,8 @@ export interface Config {
   /** For a path without a known route name (`GUARD_UPSTREAM`): the setup
    *  from before there were routes, `/v1/…` straight to one provider. */
   fallback?: Upstream;
+  /** The profile these settings come from, see `profiles.ts`. */
+  profile?: string;
   mode: Mode;
   /** In block mode, only report what the user typed and the system prompt,
    *  never refuse them (`GUARD_TRUST_USER`). For an agent only its owner
@@ -977,7 +982,8 @@ export interface Limits {
   /** `GUARD_MAX_TOKENS`: the most output one answer may ask for. A larger
    *  `max_tokens` or `max_completion_tokens` is lowered to it. */
   maxTokens?: number;
-  /** `GUARD_RATE`: requests per minute, for the whole guard. */
+  /** `GUARD_RATE`: requests per minute, for the whole guard — with profiles,
+   *  for each of them. */
   perMinute?: number;
 }
 
@@ -1076,6 +1082,17 @@ function unscannable(message: string, anthropic: boolean, status = 403): Respons
   return Response.json(body, { status });
 }
 
+/** One handler per profile, one for the routes without. Each remembers on its
+ *  own what it has scanned: what a lax profile let through is not thereby
+ *  seen by a strict one. */
+export function profiled(cfg: Config, byRoute: { [route: string]: Config }, writeLog: (r: Record) => Promise<void>) {
+  const handlers = new Map([cfg, ...Object.values(byRoute)].map((c) => [c, handler(c, writeLog)]));
+  return (req: Request): Promise<Response> => {
+    const to = route(cfg, new URL(req.url).pathname);
+    return handlers.get((to && byRoute[to.name ?? ""]) ?? cfg)!(req);
+  };
+}
+
 export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
   const refused = new Map<string, string>();
   /** Tool definitions and system prompts by hash: "" when scanned and let
@@ -1104,7 +1121,7 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
   // A log that cannot be written must not decide what is refused.
   const write = async (r: Record) => {
     try {
-      await writeLog(r);
+      await writeLog(cfg.profile ? { ...r, profile: cfg.profile } : r);
     } catch (e) {
       console.error("guard: verdict log not written:", e instanceof Error ? e.message : e);
     }
@@ -1137,7 +1154,7 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
       if (now !== minute) [minute, used] = [now, 0];
       if (++used > perMinute) {
         // Once a minute: an agent retrying would fill the log.
-        if (used === perMinute + 1) await write(record({ direction: "input", text: "" }, "block", [overLimit("rate_limited", `More than ${perMinute} requests in a minute (GUARD_RATE)`)], true, undefined, to.name));
+        if (used === perMinute + 1) await write(record({ direction: "input", text: "" }, "block", [overLimit("rate_limited", `More than ${perMinute} requests in a minute (${cfg.profile ? `profile ${cfg.profile}` : "GUARD_RATE"})`)], true, undefined, to.name));
         return limited(anthropic, 60 - Math.floor(Date.now() / 1000) % 60);
       }
     }
@@ -1178,7 +1195,7 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
     const asked = [body.model, ...(Array.isArray(body.models) ? body.models : [])].map(str);
     const wrong = asked.findIndex((m) => !allowed(m, models ?? []));
     if (models && wrong >= 0) {
-      const rec = record({ direction: "input", text: "" }, "block", [overLimit("model_not_allowed", `${asked[wrong] ?? "No model"} is not in GUARD_MODELS`)], true, model, to.name);
+      const rec = record({ direction: "input", text: "" }, "block", [overLimit("model_not_allowed", `${asked[wrong] ?? "No model"} is not in ${cfg.profile ? `the models of profile ${cfg.profile}` : "GUARD_MODELS"}`)], true, model, to.name);
       await write(rec);
       return refusal(rec, anthropic);
     }
@@ -1388,7 +1405,7 @@ function relay(resp: Response, body?: BodyInit | null): Response {
 
 /** Over `GUARD_RATE`: the agent's SDK waits and tries again. */
 function limited(anthropic: boolean, seconds: number): Response {
-  const message = "dlprevent-guard: too many requests (GUARD_RATE)";
+  const message = "dlprevent-guard: too many requests in this minute";
   const body = anthropic ? { type: "error", error: { type: "rate_limit_error", message } } : { error: { message, type: "guard_rate_limited", code: "rate_limit_exceeded" } };
   return new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": String(seconds) } });
 }
@@ -1463,18 +1480,26 @@ if (import.meta.main) {
     console.log(`guard: ${r.direction} ${r.verdict} ${r.action} ${r.layers.map((l) => l.rule ?? l.layer).join(",")}`);
     await Deno.writeTextFile(cfg.log, JSON.stringify(r) + "\n", { append: true, create: true });
   };
+  let byRoute: { [route: string]: Config };
+  try {
+    byRoute = await profilesOf(cfg, Deno.env.toObject(), (name) => Deno.readTextFile(`/etc/dlprevent-guard/profiles/${name}.json`));
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : e);
+    Deno.exit(1);
+  }
   const port = Number(Deno.env.get("GUARD_PORT") ?? "8787");
   // Whoever reaches the guard spends the provider key it carries. The
   // container sets 0.0.0.0 and publishes the port on 127.0.0.1 only.
   const hostname = Deno.env.get("GUARD_HOST") ?? "127.0.0.1";
   const keyOf = (u: Upstream) => (u.key ? "key set by the guard" : "key from the agent");
   console.log(`dlprevent-guard on ${hostname}:${port}, mode ${mode}${cfg.trustUser ? ", user trusted" : ""}, log ${cfg.log}`);
-  if (fallback) console.log(`  /v1/…  -> ${fallback.url}, ${keyOf(fallback)}`);
-  for (const [n, u] of Object.entries(routes)) console.log(`  /${n}/…  -> ${u.url}, ${keyOf(u)}`);
+  const under = (route: string) => (byRoute[route] ? `, profile ${byRoute[route].profile}, mode ${byRoute[route].mode}` : "");
+  if (fallback) console.log(`  /v1/…  -> ${fallback.url}, ${keyOf(fallback)}${under("")}`);
+  for (const [n, u] of Object.entries(routes)) console.log(`  /${n}/…  -> ${u.url}, ${keyOf(u)}${under(n)}`);
   if (cfg.settings.report_only_rules?.length) console.log(`  only reported: ${cfg.settings.report_only_rules.join(", ")}`);
   if (models.length) console.log(`  models: ${models.join(", ")}`);
   if (limits.maxTokens || limits.perMinute) console.log(`  at most ${limits.maxTokens ?? "any"} tokens an answer, ${limits.perMinute ?? "any"} requests a minute`);
-  const handle = handler(cfg, write);
+  const handle = profiled(cfg, byRoute, write);
   // One line per request: whether the agent goes through the guard at all
   // is the first thing anyone asks, and findings alone cannot answer it.
   // Method, path, status and time — no body, no header.

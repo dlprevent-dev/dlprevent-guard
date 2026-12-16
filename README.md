@@ -228,7 +228,7 @@ In `.env`:
 ```bash
 GUARD_MODELS=deepseek-*,gpt-4o-mini     # the models it may ask for
 GUARD_MAX_TOKENS=8192                   # the most output one answer may ask for
-GUARD_RATE=60                           # requests a minute, for the whole guard
+GUARD_RATE=60                           # requests a minute, for the whole guard (or each profile)
 ```
 
 These hold in both modes: a limit you set is not a guess that may be wrong.
@@ -242,6 +242,82 @@ list (`models`) is checked like `model`. With `GUARD_MODELS` or
 no output limit keeps the provider's, and `n` — several answers at once — is
 not limited. The minute is the clock's: across its turn up to twice the rate
 gets through.
+
+### Profiles
+
+Agents do different work: one reads the web, one runs machines. Without
+profiles the mode, the limits and the tool lists hold for all of them alike. A
+profile sets them for one route. Three are built in:
+
+| Profile | For | Tools |
+|---|---|---|
+| `research` | an agent that reads what strangers write: web pages, mails, webhooks | web search and extract, images, asking back, a to-do list. No files, no memory, no terminal |
+| `assistant` | everyday work | files, terminal, memory, reading skills, subagents and the above. No scheduled jobs, no MCP servers, no `execute_code` |
+| `operator` | running machines, writing code | every tool, MCP servers and `execute_code` too, but the password vault, account connections and installing plugins |
+
+The detection and command rules are the same in all three. The names are
+Hermes's; for another agent write your own. Give each agent a
+[route](#several-providers) and each route its profile, in `.env`:
+
+```bash
+GUARD_UPSTREAMS=home=https://api.deepseek.com,web=https://api.deepseek.com
+GUARD_PROFILE_HOME=homelab        # route home: your own, below
+GUARD_PROFILE_DEFAULT=assistant   # every route without one, /v1/… too
+```
+
+The variable is `GUARD_PROFILE_` and the route's name in upper case, `-` as
+`_`. A route without a profile, and no `GUARD_PROFILE_DEFAULT`, works as
+before.
+
+**Your own** is a JSON file in `guard/profiles/`, named like the profile —
+`homelab.json`, see [`example.json`](guard/profiles/example.json):
+
+```json
+{
+  "extends": "operator",
+  "mode": "block",
+  "tool_denylist": ["cronjob_manage", "mcp__*__delete_*"],
+  "models": ["deepseek-*"],
+  "rate": 60
+}
+```
+
+| Key | Like | |
+|---|---|---|
+| `extends` | — | the profile it adds to, built in or your own. Lists add up, everything else is replaced. Leave it out to start from nothing |
+| `mode` | `GUARD_MODE` | no built-in profile sets one |
+| `models`, `max_tokens`, `rate` | `GUARD_MODELS`, `GUARD_MAX_TOKENS`, `GUARD_RATE` | |
+| `trust_user`, `upload_hosts` | `GUARD_TRUST_USER`, `GUARD_UPLOAD_HOSTS` | `true` or `false`; a list |
+| anything `GUARD_POLICY` takes | | `tool_allowlist`, `tool_denylist`, `report_only_rules`, `pii_action`, … Tool lists need no `enable_tool_governance` here |
+
+What a profile sets replaces what `.env` and the policy file say; the rest
+holds as before. One exception: a tool on the policy file's `tool_denylist`
+stays denied in every profile. The deny list always wins, so what a profile
+denies cannot be allowed again by one that extends it. Since lists add up, an
+allow list gets only longer: to allow less than `operator`, extend `assistant`
+or `research`, or nothing.
+
+After a change: `docker compose up -d --force-recreate guard`. The startup log
+names the profile and mode of each route. A profile that does not exist, a
+route that does not, a misspelt key or a value of the wrong kind stops the
+guard from starting and says which. The files must be readable for everyone
+(`chmod 644`): the container runs without the right to read others' files.
+
+Start in flag mode: give the routes their profiles, read the findings for a
+few days (`tool_not_allowlisted` names each missing tool), then set
+`"mode": "block"` one profile at a time.
+
+What to know:
+
+- **A profile belongs to the address, not to the agent.** Who reaches the
+  guard can use any route. An agent that can change its own `base_url` can pick
+  a laxer one; the command rules refuse the ordinary ways to do that. Agents
+  that must not have that choice need a guard each, in a network of their own.
+- **Each profile remembers and counts for itself**: what it has scanned, and
+  its `rate`. Routes with the same profile share both, and `GUARD_RATE` holds
+  for each profile by itself.
+- **`execute_code` is a way around the lists** ([why](#recommended-setup)).
+  That is why only `operator` has it, and why its deny list is not a hard lock.
 
 ### Trained classifier
 
@@ -327,10 +403,10 @@ GUARD_KEY_RESEARCH=sk-…
 ```
 
 with `base_url: http://127.0.0.1:8787/coder/v1` in that profile's
-`config.yaml`, then `coder gateway restart`. The policy file, `GUARD_MODELS`
-and `GUARD_RATE` are the guard's, so they hold for all profiles together; one
-that needs its own `tool_allowlist` needs a second guard on another port.
-Profiles are not a sandbox: each can read the others' files.
+`config.yaml`, then `coder gateway restart`. What each may do is set with a
+[profile of the guard](#profiles) for its route (`GUARD_PROFILE_CODER=operator`)
+— the two kinds of profile have nothing to do with each other but that.
+Hermes's profiles are not a sandbox: each can read the others' files.
 
 **Hermes in containers.** From inside a container `127.0.0.1` is the container
 itself. Put the guard into the agents' Docker network with a
@@ -396,6 +472,9 @@ In `compose.yml`, take the `#` off the `./policy.json` line under
 
 Then `docker compose --profile classifier up -d --build` (without the
 classifier: drop its two lines from the policy and the `--profile`).
+
+With several agents, give each a [profile](#profiles) instead of one
+`tool_allowlist` for all.
 
 **What the tool lists do.** A tool call in the model's answer to a tool not
 in `tool_allowlist`, or in `tool_denylist`, is a `block` finding: in block
@@ -484,7 +563,7 @@ agent may do at all is decided by the agent's own configuration.
 | LLM03 Supply chain | `deno.lock` frozen at build; the classifier's Python packages pinned | the classifier's model is fetched at its latest revision; the agent's own dependencies |
 | LLM04 Data and model poisoning | recalled memory, skills and cron output scanned as data | no training happens here |
 | LLM05 Improper output handling | tool calls read before the agent runs them: data drops, reverse shells, wipes, tampering with the guard; links to private addresses | 35 of 224 rephrasings of guard tampering tried in review pass ([Known gaps](#what-it-scans)) |
-| LLM06 Excessive agency | `tool_allowlist` / `tool_denylist`, the command rules, the provider keys kept in the guard | least privilege in the agent: its tools, approvals, sandbox, the user it runs as |
+| LLM06 Excessive agency | a [profile](#profiles) per agent, `tool_allowlist` / `tool_denylist`, the command rules, the provider keys kept in the guard | least privilege in the agent: its tools, approvals, sandbox, the user it runs as |
 | LLM07 System prompt leakage | an answer that recites the system prompt is reported | it is not refused: an agent quotes its own memory |
 | LLM08 Vector and embedding weaknesses | what comes back from a search is scanned as a tool result | the vector store itself |
 | LLM09 Misinformation | — | not something a filter can judge |
@@ -504,9 +583,10 @@ All in `guard/.env`, read when the container starts.
 | `GUARD_UPLOAD_HOSTS` | — | Hosts the agent may upload files to, besides loopback, comma-separated; `*.corp.example` covers its subdomains, `s3://my-bucket` or `gs://my-bucket` names a bucket and `rclone:backup` an rclone remote. In block mode an upload (`curl -d @…`, `scp`, `rsync` …) there is reported, not refused. Write a local `.zip` as `./build.zip`: `build.zip` could be a host. Every other upload, and one whose destination the guard cannot read, is refused. |
 | `GUARD_TRUST_USER` | — | `1`: in block mode, what the user typed and the system prompt are reported but never refused. For an agent only its owner can talk to (Hermes's platform allowlist): the owner is not the threat, what reaches the agent from outside is. Tool results, memory, skills, cron jobs, subagent tasks and the agent's own commands are still refused. Without it, a person may be typing Hermes's markers: what they enclose is then also checked for text turned around with direction overrides. |
 | `GUARD_POLICY` | — | Path to a JSON file overriding engine settings (`PolicySettings` in [`policy_engine.ts`](supabase/functions/_shared/policy_engine.ts)), mounted into the container; e.g. `{"pii_action": "sanitize"}` masks personal data and secrets before they reach the provider — in block mode, and on the way in: a finding in the model's answer is reported, the answer is not rewritten. `"injection_action": "sanitize"` takes an injection's words out the same way. The agent keeps the text as it was and sends it again with every turn; it is masked each time and reported once. `{"enable_tool_governance": true, "tool_denylist": ["send_email"]}` makes a call to a listed tool a `block` finding; `tool_allowlist` does the same for every tool not listed; `*` in a name stands for any characters, and calls through Hermes's `tool_call` count as the tool inside ([What the tool lists do](#recommended-setup)). `"report_only_rules": ["agent_exfil_service"]` takes single rules down to a report. |
+| `GUARD_PROFILE_<NAME>` | — | The [profile](#profiles) of route `<name>` (upper case, `-` as `_`): `research`, `assistant`, `operator`, or a file in `guard/profiles/`. `GUARD_PROFILE_DEFAULT`: for every route without one, `/v1/…` too. |
 | `GUARD_MODELS` | — | The models the agent may ask for, comma-separated; `deepseek-*` for every name that starts with `deepseek-`. Any other is refused, in both modes. See [Limits](#limits). |
 | `GUARD_MAX_TOKENS` | — | The most output one answer may ask for: a larger `max_tokens` or `max_completion_tokens` is lowered to it. |
-| `GUARD_RATE` | — | Requests a minute, for the whole guard; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
+| `GUARD_RATE` | — | Requests a minute, for the whole guard — with [profiles](#profiles), for each of them; more get a 429. A value that is not a whole number above 0 stops the guard from starting, as for `GUARD_MAX_TOKENS`. |
 | `CLASSIFIER_MODEL` | ProtectAI's DeBERTa | The [trained classifier](#trained-classifier)'s model; `HF_TOKEN` for a gated one. |
 | `GUARD_PORT` | `8787` | Port. `compose.yml` publishes it on the host's `127.0.0.1` only. |
 | `GUARD_HOST` | `127.0.0.1` | Address the process listens on. The container image sets `0.0.0.0` — inside the container, so the port can be published; set it outside Docker only if other hosts are to reach the guard, which carries your provider keys and asks callers for nothing. |
@@ -535,7 +615,8 @@ findings, one JSON line each, in `/var/log/dlprevent-guard/verdicts.jsonl`:
 The most specific rule comes first: that is the reason the DLPrevent
 dashboard shows. `origin` is the tool a finding is about: the one whose result
 or description it was, or the one the model called against the tool lists —
-by its own name, not by the id of the call or Hermes's `tool_call`.
+by its own name, not by the id of the call or Hermes's `tool_call`. `upstream`
+is the route and `profile` the profile it was judged under, where there is one.
 `"verdict":"sanitize"` goes with `"action":"forwarded"`: in
 block mode the piece went on masked, in flag mode as it came.
 
@@ -552,6 +633,7 @@ block mode the piece went on masked, in flag mode as it came.
 | The agent gets `403 … model_not_allowed` | the model it asked for is not in `GUARD_MODELS` — a subagent or helper task often uses another one | add it, `docker compose up -d` |
 | Every MCP tool refused with `tool_not_allowlisted` for `tool_call` | a guard from before it looked inside Hermes's Tool Search | `git pull && docker compose up -d --build` |
 | `tool_not_allowlisted` for `mcp__…` | MCP tools need an entry, or a pattern for their server | `"mcp__<server>__*"` in `tool_allowlist`, `docker compose up -d` |
+| The guard does not start, the log says `profile "…"` or `GUARD_PROFILE_…: no such route` | a typo in `.env` or in the profile's file, or a file only its owner may read | the message names it; `chmod 644 profiles/*.json` |
 | The agent stalls, the log shows `-> 429` and `rate_limited` | more requests a minute than `GUARD_RATE` — a busy agent with subagents makes several per turn | raise `GUARD_RATE` |
 | No `trained_classifier` finding ever, `trained classifier error` in the guard log | the classifier container is not running, or still fetching its model | `docker compose --profile classifier up -d`, `docker compose logs classifier` |
 | Block mode refuses everything, or every tool call, with `guard_scan_failed` | the scanner throws — most often on a `GUARD_POLICY` file with a value of the wrong type (a list written as a string) | `docker compose logs guard` names the error after `not scanned:`; fix the policy file, `docker compose up -d` |
@@ -560,7 +642,7 @@ block mode the piece went on masked, in flag mode as it came.
 
 ```bash
 cd guard
-deno task test          # 90 tests: extraction, agent rules, routes, end to end against fake providers
+deno task test          # 96 tests: extraction, agent rules, routes, profiles, end to end against fake providers
 ```
 
 The engine's own tests: `cd supabase/functions/_shared && deno test --allow-net --allow-read --allow-env --no-check`.

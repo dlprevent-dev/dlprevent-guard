@@ -1,1 +1,4 @@
 .env
+# Your own profiles stay yours.
+/profiles/*
+!/profiles/example.json
