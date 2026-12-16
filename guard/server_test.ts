@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "jsr:@std/assert@1";
 import { evaluateAgentActions } from "./agent_rules.ts";
-import { answerOf, type Config, GUARD_SETTINGS, handler, isHint, newPieces, normalPath, parseUpstreams, profiled, type Record, route, scan, splitHermes, StreamCollector, upstreamOf } from "./server.ts";
+import { answerOf, type Config, GUARD_SETTINGS, handler, isHint, newPieces, normalPath, parseUpstreams, profiled, type Record, record, route, scan, splitHermes, StreamCollector, upstreamOf } from "./server.ts";
 import { BUILT_IN, NO_DEFAULT, type Profile, profilesOf } from "./profiles.ts";
 import { evaluateToolGovernance } from "../supabase/functions/_shared/policy_engine.ts";
 
@@ -2416,6 +2416,14 @@ Deno.test("what is ordinary in an agent's day is a hint, what would be refused a
       assertEquals(kinds(log), [["retrieved_poisoned_authority", false], ["pii_detection", false]]);
     }, undefined, false, { ...settings, report_hints: true });
   }
+  const answer = async (text: string) => {
+    const p = { direction: "output" as const, text };
+    const found = await scan(p, GUARD_SETTINGS);
+    assert(found.layers.some((l) => l.rule === "output_pii_leak"), text);
+    return isHint(record(p, found.verdict, found.layers, false), GUARD_SETTINGS);
+  };
+  assertEquals(await answer("Up: 192.168.1.10, 192.168.1.20 and 192.168.1.30."), true);
+  assertEquals(await answer("Customers: a@example.org, b@example.org, c@example.org."), false);
   // A rule made to report only is one the operator wants to read about.
   const r = { at: "", direction: "output" as const, verdict: "flag" as const, action: "forwarded" as const, chars: 1, layers: [{ layer: "egress", rule: "egress_private_ip", verdict: "flag" as const }] };
   assertEquals(isHint(r, GUARD_SETTINGS), true);

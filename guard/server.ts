@@ -965,6 +965,8 @@ export function isHint(r: Record, settings: GuardSettings): boolean {
     if (l.verdict !== "flag" || settings.report_only_rules?.includes(rule)) return false;
     // Addresses, not a card number or a key.
     if (rule === "pii_detection") return /^PII detected: (?:(?:email|phone|ipv4)(?:, )?)+ \(/.test(l.reason ?? "");
+    // An answer that lists three machines. Three mail addresses are an alert.
+    if (rule === "output_pii_leak") return /^Output contains \d+ PII items \(ipv4\)/.test(l.reason ?? "");
     // An agent words its own tools anew with its settings (Hermes:
     // `delegate_task`); the rug pull is an MCP server's.
     if (rule === "tool_definition_changed") return !r.origin?.startsWith("mcp_");
