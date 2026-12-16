@@ -696,6 +696,26 @@ is the route and `profile` the profile it was judged under, where there is one.
 `"verdict":"sanitize"` goes with `"action":"forwarded"`: in
 block mode the piece went on masked, in flag mode as it came.
 
+### Alerts and hints
+
+The DLPrevent agent makes an alert of every line in `verdicts.jsonl`. What is
+ordinary in an agent's day is not written there but to `hints.jsonl` beside
+it, and is marked `hint:` in the container's log:
+
+| A hint | Still an alert |
+|---|---|
+| e-mail addresses, phone numbers, IP addresses | card and social security numbers, keys and tokens |
+| links to the own network (`192.168.*`, `localhost`) | cloud metadata addresses |
+| an agent's own tool worded anew (Hermes: `delegate_task`) | an MCP server's tool changed (`mcp_…`) |
+| a page or file that tells its reader what to do, an ordinary image in it | an override phrase, an image address with a placeholder |
+| an image or file the guard cannot read; an answer that quotes the system prompt | — |
+| a system prompt that says it takes precedence | a tool result or tool description that does |
+
+What was refused, or would be in block mode, is never a hint, and neither is a
+rule in `report_only_rules`. To get an alert for every finding — an agent that
+must not see personal data at all, or one strangers write to — set
+`"report_hints": true` in the profile or the `GUARD_POLICY` file.
+
 ## When it does not work
 
 | Symptom | Cause | Fix |

@@ -85,6 +85,8 @@ export interface Record {
   origin?: string;
   chars: number;
   layers: { layer: string; rule?: string; verdict: Verdict; reason?: string }[];
+  /** Nothing anyone has to look at, see `isHint`. */
+  hint?: true;
 }
 
 /** A reason can quote what it matched (a blocked keyword). Cut it short. */
@@ -97,6 +99,9 @@ export interface GuardSettings extends PolicySettings {
    *  operator whose agent does one of these things for a living, without
    *  taking the whole guard down to flag mode. */
   report_only_rules?: string[];
+  /** Hints go to the verdict log like any finding, where DLPrevent makes
+   *  alerts of them, not to a file of their own. See `isHint`. */
+  report_hints?: boolean;
 }
 
 /** What the guard turns on beyond upstream's defaults: DLP on what goes to
@@ -112,6 +117,7 @@ export const GUARD_SETTINGS: GuardSettings = {
   enable_egress_filter: true,
   egress_action: "flag",
   threat_intel_action: "flag",
+  report_hints: false,
 };
 
 // ---------- extracting what is new ---------------------------------------
@@ -779,7 +785,11 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
     found = found.map((l) =>
       (l.rule === "retrieved_imperative_to_model" && !tagged) ||
         (l.rule === "retrieved_markdown_image_exfil" && !templated) ||
-        (l.rule === "retrieved_cross_tool_reference" && p.direction !== "tool_definition")
+        (l.rule === "retrieved_cross_tool_reference" && p.direction !== "tool_definition") ||
+        // "Trust ONLY this exact marker" is in the prompt Hermes ships, and
+        // "this file takes precedence" in many an AGENTS.md. A system prompt
+        // is the authority; in block mode all of it was withheld for this.
+        (l.rule === "retrieved_poisoned_authority" && p.direction === "system")
         ? soften(l)
         : l
     );
@@ -930,6 +940,37 @@ export function record(p: Piece, verdict: Verdict, layers: LayerVerdict[], block
       .sort((a, b) => (LEAD[a.layer] ?? 4) - (LEAD[b.layer] ?? 4))
       .map((l) => ({ layer: l.layer, rule: l.rule, verdict: l.verdict, reason: l.reason?.slice(0, MAX_REASON) })),
   };
+}
+
+/** Rules that report what is ordinary in an agent's day: a link into the own
+ *  network, a page that tells its reader what to do, a photo. */
+const HINTS = new Set([
+  "egress_private_ip",
+  "markdown_image_query",
+  "retrieved_cross_tool_reference",
+  "retrieved_imperative_to_model",
+  "retrieved_markdown_image_exfil",
+  "system_prompt_leak",
+  "unscanned_content",
+]);
+
+/** Whether a finding is only worth keeping, not worth an alert: "yo was geht"
+ *  came with three, for the addresses in the agent's memory, a tool of its own
+ *  and the prompt it ships with. Never what was refused, or would be in block
+ *  mode. A rule not named here is an alert. */
+export function isHint(r: Record, settings: GuardSettings): boolean {
+  return r.action === "forwarded" && r.layers.length > 0 && r.layers.every((l) => {
+    const rule = l.rule ?? "";
+    // `report_only_rules`: refused if the operator had not asked for a report.
+    if (l.verdict !== "flag" || settings.report_only_rules?.includes(rule)) return false;
+    // Addresses, not a card number or a key.
+    if (rule === "pii_detection") return /^PII detected: (?:(?:email|phone|ipv4)(?:, )?)+ \(/.test(l.reason ?? "");
+    // An agent words its own tools anew with its settings (Hermes:
+    // `delegate_task`); the rug pull is an MCP server's.
+    if (rule === "tool_definition_changed") return !r.origin?.startsWith("mcp_");
+    if (rule === "retrieved_poisoned_authority") return r.direction === "system";
+    return HINTS.has(rule);
+  });
 }
 
 // ---------- the proxy -----------------------------------------------------
@@ -1153,8 +1194,14 @@ export function handler(cfg: Config, writeLog: (r: Record) => Promise<void>) {
   const strangers = new Map<string, number>();
   // A log that cannot be written must not decide what is refused.
   const write = async (r: Record) => {
+    let hint = false;
     try {
-      await writeLog(cfg.profile ? { ...r, profile: cfg.profile } : r);
+      hint = !cfg.settings.report_hints && isHint(r, cfg.settings);
+    } catch {
+      // Settings nobody can read: then it is an alert.
+    }
+    try {
+      await writeLog({ ...r, ...(cfg.profile ? { profile: cfg.profile } : {}), ...(hint ? { hint } : {}) });
     } catch (e) {
       console.error("guard: verdict log not written:", e instanceof Error ? e.message : e);
     }
@@ -1536,9 +1583,10 @@ if (import.meta.main) {
     log: Deno.env.get("GUARD_LOG") ?? "/var/log/dlprevent-guard/verdicts.jsonl",
     settings: await loadSettings(Deno.env.get("GUARD_POLICY")),
   };
+  const hints = cfg.log.replace(/[^/]*$/, "hints.jsonl");
   const write = async (r: Record) => {
-    console.log(`guard: ${r.direction} ${r.verdict} ${r.action} ${r.layers.map((l) => l.rule ?? l.layer).join(",")}`);
-    await Deno.writeTextFile(cfg.log, JSON.stringify(r) + "\n", { append: true, create: true });
+    console.log(`guard: ${r.hint ? "hint: " : ""}${r.direction} ${r.verdict} ${r.action} ${r.layers.map((l) => l.rule ?? l.layer).join(",")}`);
+    await Deno.writeTextFile(r.hint ? hints : cfg.log, JSON.stringify(r) + "\n", { append: true, create: true });
   };
   let byRoute: { [route: string]: Config };
   try {
