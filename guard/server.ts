@@ -37,10 +37,11 @@ import {
   hasImportantTag,
   MAX_REGEX_INPUT_LEN,
   type LayerVerdict,
+  type PolicyRule,
   type PolicySettings,
   type Verdict,
 } from "../supabase/functions/_shared/policy_engine.ts";
-import { type Current, follow, managedOf, profilesOf } from "./profiles.ts";
+import { checkTextRules, type Current, follow, managedOf, profilesOf, type TextRule } from "./profiles.ts";
 import { BRIDGE, evaluateAgentActions, type ToolCall, unbridge } from "./agent_rules.ts";
 import { evaluateOverrides } from "./languages.ts";
 
@@ -95,6 +96,7 @@ const MAX_ORIGIN = 64;
 
 /** Upstream's settings and the guard's own. */
 export interface GuardSettings extends PolicySettings {
+  text_rules?: TextRule[];
   /** Rules that only report, by name: a finding of one never refuses. For an
    *  operator whose agent does one of these things for a living, without
    *  taking the whole guard down to flag mode. */
@@ -664,7 +666,10 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
   p = { ...p, text: squeeze(p.text), asSent: p.asSent === undefined ? undefined : squeeze(p.asSent) };
   const base = {
     legacy: { blocked_keywords: [], allowed_keywords: [], use_global_defaults: false },
-    rules: [],
+    rules: (settings.text_rules ?? []).map((r): PolicyRule => ({
+      id: r.name, name: `text:${r.name}`, kind: "literal", config: { text: r.text },
+      direction: r.direction, enabled: true, severity: r.action === "block" ? "high" : "med",
+    })),
     intents: [],
     settings,
   };
@@ -705,7 +710,7 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
       own.push({ layer: "egress", rule: "markdown_image_query", verdict: "flag", reason: "Output shows an image whose address carries a query: what is in it leaves when the image loads." });
     }
     const layers = reportOnly([...own, ...acts], settings);
-    return { verdict: layers.length ? aggregate(layers, settings) : r.verdict, layers };
+    return { verdict: layers.length ? combine(layers, settings) : r.verdict, layers };
   }
   // A tool result is data, not a prompt. Upstream's heuristics look for
   // what a *person* hides in a prompt — encoded payloads, gibberish
@@ -797,7 +802,7 @@ export async function scan(p: Piece, settings: GuardSettings, ctx: Context = {})
   }
   layers = reportOnly(layers, settings);
   // The verdict is the kept layers': upstream's counts what was filtered out.
-  const verdict = layers.length || tool || kept.length < r.layers.length ? aggregate(layers, settings) : r.verdict;
+  const verdict = layers.length || tool || kept.length < r.layers.length ? combine(layers, settings) : r.verdict;
   if (verdict !== "sanitize") return { verdict, layers };
   // What goes on in the piece's place: the engine's own redaction — of the
   // text as the agent sent it, where the scan read it without its labels.
@@ -851,8 +856,19 @@ const soften = (l: LayerVerdict): LayerVerdict => l.verdict === "block" ? { ...l
 
 /** `report_only_rules` applied. Upstream names the same rule
  *  `…:normalized` when it fired on the text with its disguises removed. */
+const onlyReports = (l: LayerVerdict, settings: GuardSettings) =>
+  settings.report_only_rules?.includes(l.rule?.startsWith("text:") ? l.rule : l.rule?.replace(/:normalized$/, "") ?? "");
 const reportOnly = (layers: LayerVerdict[], settings: GuardSettings): LayerVerdict[] =>
-  layers.map((l) => settings.report_only_rules?.includes(l.rule?.replace(/:normalized$/, "") ?? "") ? soften(l) : l);
+  layers.map((l) => onlyReports(l, settings) ? soften(l) : l);
+
+/** Strict mode promotes ordinary flags to blocks. Explicit reports never
+ *  count towards that promotion, even alongside another finding. */
+function combine(layers: LayerVerdict[], settings: GuardSettings): Verdict {
+  if (!settings.strict_mode) return aggregate(layers, settings);
+  const enforced = layers.filter((l) => l.verdict !== "flag" || !(l.rule?.startsWith("text:") || onlyReports(l, settings)));
+  const result = aggregate(enforced, settings);
+  return result === "allow" && enforced.length < layers.length ? "flag" : result;
+}
 
 /** What the guard could not scan. A `block`: in block mode nothing passes
  *  unread — whoever can make a scan throw would otherwise have a way past
@@ -1563,6 +1579,10 @@ function refusal(rec: Record, anthropic: boolean): Response {
 async function loadSettings(path: string | undefined): Promise<GuardSettings> {
   if (!path) return GUARD_SETTINGS;
   const own = JSON.parse(await Deno.readTextFile(path));
+  if (own.text_rules !== undefined) {
+    checkTextRules(own.text_rules);
+    if (own.text_rules.length && own.enable_patterns === false) throw new Error("GUARD_POLICY: text rules require enable_patterns");
+  }
   const only = own.report_only_rules;
   // As a string, `includes` would take part of a name for the name.
   if (only !== undefined && !(Array.isArray(only) && only.every((r) => typeof r === "string"))) {

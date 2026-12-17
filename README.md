@@ -337,6 +337,7 @@ before.
 |---|---|---|
 | `extends` | — | the profile it adds to, built in or your own. Lists add up, everything else is replaced. Leave it out to start from nothing |
 | `mode` | `GUARD_MODE` | no built-in profile sets one |
+| `text_rules` | — | [Literal text rules](#text-rules) for input, output or both |
 | `models`, `max_tokens`, `rate` | `GUARD_MODELS`, `GUARD_MAX_TOKENS`, `GUARD_RATE` | |
 | `trust_user`, `upload_hosts` | `GUARD_TRUST_USER`, `GUARD_UPLOAD_HOSTS` | `true` or `false`; a list |
 | anything `GUARD_POLICY` takes | | `tool_allowlist`, `tool_denylist`, `report_only_rules`, `pii_action`, … Tool lists need no `enable_tool_governance` here |
@@ -385,7 +386,43 @@ Start in flag mode: give the routes their profiles, read the findings for a
 few days (`tool_not_allowlisted` names each missing tool), then set
 `"mode": "block"` one profile at a time.
 
-What to know:
+#### Text rules
+
+Under *Guard*, open a profile and choose *Add text rule*. This needs a
+dashboard newer than 0.3.2 and a guard that understands `text_rules`. Update
+the guard first. The 0.3.2 Linux agent can carry the file unchanged.
+For a profile on the host, the same setting looks like this.
+
+```json
+{
+  "extends": "assistant",
+  "text_rules": [
+    { "name": "project", "text": "Project Blue", "direction": "both", "action": "flag" }
+  ]
+}
+```
+
+The guard looks for the phrase anywhere in each scanned piece, ignoring
+case. Punctuation is literal. `input` includes system prompts, tool
+definitions and tool results. `output` includes tool calls. Use `both` for
+both directions. Each profile can have 32 rules including inherited ones.
+Names must be unique in that set and take up to 64 letters, digits, `-` or
+`_`. The phrase takes one line of up to 200 characters. Keep secrets out
+of these fields. The profile file contains the phrase in plain text.
+The finding carries only the rule name, here `text:project`.
+
+The dashboard saves new, copied and changed rules in *Report* first.
+Reopen the saved profile to choose *Block*. A rule with `"action": "block"`
+can refuse a request only when the profile runs in block mode. The usual
+trust settings still apply. Leave `enable_patterns` enabled.
+
+In a guard alert, *Only report for this profile* changes the selected
+rule for every route using that profile and its descendants. For an
+inherited rule the exception stays in the child. Other rules still apply.
+The button requires an administrator and a matching, managed dashboard
+profile. It cannot relax authentication, limits or a failed scan.
+
+#### Profile behaviour
 
 - **A profile belongs to the route, not to the agent.** Without tokens an agent
   that can change its own `base_url` can pick a laxer one. Give each route
