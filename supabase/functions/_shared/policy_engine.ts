@@ -93,7 +93,7 @@ export interface LayerVerdict {
 
 export interface PolicyRule {
   id: string;
-  kind: "regex" | "detector";
+  kind: "regex" | "detector" | "literal";
   name: string;
   config: Record<string, unknown>;
   severity: "low" | "med" | "high";
@@ -998,6 +998,9 @@ export function evaluatePatterns(
     });
   }
 
+  // dlprevent-guard: literal profile rules scan the whole piece, without
+  // running administrator-supplied regexes or quoting private text in logs.
+  let lower: string | undefined;
   for (const rule of rules) {
     if (!rule.enabled) continue;
     if (rule.direction !== "both" && rule.direction !== direction) continue;
@@ -1008,6 +1011,17 @@ export function evaluatePatterns(
       if (!ctx.detectedIntent || !rule.applies_to_intents!.includes(ctx.detectedIntent)) {
         continue;
       }
+    }
+
+    if (rule.kind === "literal") {
+      const needle = String(rule.config.text ?? "");
+      if (needle && (lower ??= text.toLowerCase()).includes(needle.toLowerCase())) {
+        out.push({
+          layer: "patterns", verdict: severityToVerdict(rule.severity),
+          rule: rule.name, reason: `Text rule "${rule.name}" matched.`,
+        });
+      }
+      continue;
     }
 
     if (rule.kind === "regex") {

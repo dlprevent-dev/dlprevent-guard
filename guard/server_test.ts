@@ -2512,3 +2512,74 @@ Deno.test("what is ordinary in an agent's day is a hint, what would be refused a
   assertEquals(isHint({ ...r, action: "blocked" }, GUARD_SETTINGS), false);
   assertEquals(isHint({ ...r, layers: [...r.layers, { layer: "patterns", rule: "agent_secret_exfil", verdict: "flag" }] }, GUARD_SETTINGS), false);
 });
+
+Deno.test("text rules: literal, directional, private and inherited, also under strict mode", async () => {
+  const rules = [
+    { name: "project", text: "Plan A.*", direction: "input" },
+    { name: "answer", text: "Plan A.*", direction: "output", action: "block" },
+  ];
+  const m = managedOf(JSON.stringify({ version: 1, routes: { home: "lab", "qwen-token": "parent" }, profiles: {
+    parent: { mode: "block", text_rules: rules, strict_mode: true },
+    lab: { extends: "parent", report_only_rules: ["text:answer"] },
+  } }));
+  const { home, "qwen-token": parent } = await profilesOf(ROUTES, {}, files({}), m);
+  const text = "the plan a.* is ready";
+  for (const direction of ["input", "tool_result", "system", "tool_definition", "output"] as const) {
+    const piece = { direction, text };
+    const { layers, verdict } = await scan(piece, home.settings);
+    assertEquals(verdict, "flag", direction);
+    assertEquals(layers.map((l) => l.rule), [direction === "output" ? "text:answer" : "text:project"]);
+    assert(!JSON.stringify(record(piece, verdict, layers, false)).toLowerCase().includes("plan a"));
+    assertEquals((await scan(piece, parent.settings)).verdict, direction === "output" ? "block" : "flag");
+    assertEquals((await scan({ direction, text: "the plan abc is ready" }, home.settings)).verdict, "allow");
+  }
+  assertEquals((await scan({ direction: "input", text: text + " " + INJECTION }, home.settings)).verdict, "block");
+  const named = { ...home.settings, report_only_rules: ["text:normalized"],
+    text_rules: [{ ...rules[1], name: "normalized", direction: "both" as const, action: "block" as const }] };
+  assertEquals((await scan({ direction: "input", text }, named)).verdict, "flag");
+});
+
+Deno.test("text rules: a reload changes the decision on one route, even for a previously refused message", async () => {
+  const up = Deno.serve({ port: 0, onListen() {} }, () => Response.json({ choices: [{ message: { content: "ok" } }] }));
+  const url = `http://127.0.0.1:${up.addr.port}`;
+  const cfg = { ...ROUTES, routes: { home: { url }, web: { url } } };
+  const make = (action: string, only: string[] = []) => profilesOf(cfg, {}, files({}), managedOf(JSON.stringify({
+    version: 2, routes: { home: "lab" }, profiles: { lab: { mode: "block", report_only_rules: only,
+      text_rules: [{ name: "mine", text: "blue house", direction: "both", action }] } },
+  })));
+  const log: Record[] = [];
+  const serve = profiled(cfg, await make("flag"), (r) => Promise.resolve(void log.push(r)));
+  async function ask(route: string) {
+    const res = await serve(new Request(`http://guard/${route}/v1/chat/completions`, { method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "a blue house" }] }) }));
+    await res.body?.cancel();
+    return res.status;
+  }
+  try {
+    assertEquals(await ask("home"), 200);
+    serve.use(await make("block"));
+    assertEquals(await ask("home"), 403);
+    assertEquals(await ask("web"), 200);
+    serve.use(await make("block", ["text:mine"]));
+    assertEquals(await ask("home"), 200);
+    assertEquals(log.map((r) => [r.profile, r.layers[0].rule, r.action]), [
+      ["lab", "text:mine", "forwarded"], ["lab", "text:mine", "blocked"], ["lab", "text:mine", "forwarded"],
+    ]);
+  } finally {
+    await up.shutdown();
+  }
+});
+
+Deno.test("text rules: invalid or ambiguous rules fail the whole profile", async () => {
+  const r = { name: "x", text: "abc", direction: "both" };
+  for (const text_rules of ["x", [null], [{ ...r, direction: "in" }], [{ ...r, action: "deny" }], [{ ...r, regex: true }],
+    [{ ...r, name: "text:override" }], [{ ...r, text: " " }], [{ ...r, text: "x".repeat(201) }], [r], Array(33).fill(r)]) {
+    let failed = false;
+    try {
+      await profilesOf(ROUTES, { GUARD_PROFILE_HOME: "child" }, files({ parent: { text_rules: [r] }, child: { extends: "parent", text_rules } }));
+    } catch (e) {
+      failed = String(e).includes("text");
+    }
+    assert(failed, JSON.stringify(text_rules));
+  }
+});

@@ -4,6 +4,28 @@
 
 import type { Config, GuardSettings, Mode } from "./server.ts";
 
+export interface TextRule {
+  name: string;
+  text: string;
+  direction: "input" | "output" | "both";
+  action?: Mode;
+}
+
+/** Validate the whole list after inheritance too. A name in an alert must
+ *  identify exactly one rule, even in a child profile. */
+export function checkTextRules(rules: unknown): asserts rules is TextRule[] {
+  if (!Array.isArray(rules) || rules.length > 32) throw new Error("text_rules takes up to 32 rules including inherited ones");
+  const names = new Set<string>();
+  for (const r of rules) {
+    if (!isObject(r) || Object.keys(r).some((k) => !["name", "text", "direction", "action"].includes(k))) throw new Error("invalid text rule");
+    if (typeof r.name !== "string" || !/^[\w-]{1,64}$/.test(r.name) || names.has(r.name)) throw new Error("text rule names must be unique, up to 64 letters, digits, - and _");
+    names.add(r.name);
+    if (typeof r.text !== "string" || !r.text.trim() || [...r.text].length > 200 || /[\x00-\x1f\x7f]/.test(r.text)) throw new Error("text rules take one line of 1 to 200 characters");
+    if (r.direction !== "input" && r.direction !== "output" && r.direction !== "both") throw new Error("text rule direction must be input, output or both");
+    if (r.action !== undefined && r.action !== "flag" && r.action !== "block") throw new Error("text rule action must be flag or block");
+  }
+}
+
 /** A profile file: the engine's settings as in `GUARD_POLICY`, and what is
  *  otherwise set in `.env`. */
 export interface Profile extends Partial<GuardSettings> {
@@ -62,6 +84,10 @@ const isList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) =>
 /** What is wrong with one entry of a profile, if anything. A profile is a
  *  lock: a misspelt one must not look shut and be open. */
 function wrong(key: string, v: unknown, known: GuardSettings): string | undefined {
+  if (key === "text_rules") {
+    checkTextRules(v);
+    return undefined;
+  }
   if (key === "extends") return typeof v === "string" ? undefined : "must be a profile's name";
   if (key === "mode") return v === "flag" || v === "block" ? undefined : "must be flag or block";
   if (key === "trust_user") return typeof v === "boolean" ? undefined : "must be true or false";
@@ -113,6 +139,11 @@ async function load(name: string, known: GuardSettings, read: (name: string) => 
  *  stays denied. */
 function apply(base: Config, name: string, p: Profile): Config {
   const { mode, trust_user, models, max_tokens, rate, upload_hosts, ...settings } = p;
+  const rules = settings.text_rules ?? base.settings.text_rules;
+  if (rules) {
+    checkTextRules(rules);
+    if (rules.length && !(settings.enable_patterns ?? base.settings.enable_patterns)) throw new Error(`profile "${name}": text rules require enable_patterns`);
+  }
   const denied = base.settings.tool_denylist ?? [];
   if (!isList(denied)) throw new Error("GUARD_POLICY: tool_denylist must be a list of names");
   const lists = settings.tool_allowlist || settings.tool_denylist;
