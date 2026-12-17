@@ -790,8 +790,8 @@ must not see personal data at all, or one strangers write to — set
 | The agent gets `401 … this route needs its own token` | the route has a `GUARD_TOKEN_<NAME>` and the agent sends another key, or `no-key-required` because it found none | the token as `api_key` or behind `key_env` of the provider the agent uses, its subagents and helper tasks too |
 | Log full of `GET /api/tags`, `/props`, `/version` -> 404 | the agent probing for a local model server | harmless; `GET /v1/models -> 200` means the key works |
 | Only the startup lines, no `POST` while the agent is used | the agent does not come through the guard: its `base_url`, an alias or fallback provider, or a session stored from before the switch | see the table in [DLPrevent → docs/HERMES.md](https://github.com/dlprevent-dev/dlprevent/blob/main/docs/HERMES.md#when-it-does-not-work) |
-| Findings on ordinary tool output (hashes, base64, code) | a version before `a9faa21` | `git pull && docker compose up -d --build` |
-| The model's *warning* about an attack is reported as the attack | a version before `e0275e4` | `git pull && docker compose up -d --build` |
+| Findings on ordinary tool output (hashes, base64, code) | a version before `3322a74` | `git pull && docker compose up -d --build` |
+| The model's *warning* about an attack is reported as the attack | a version before `cad44d6` | `git pull && docker compose up -d --build` |
 | The agent gets `403 … model_not_allowed` | the model it asked for is not in `GUARD_MODELS` — a subagent or helper task often uses another one | add it, `docker compose up -d` |
 | Every MCP tool refused with `tool_not_allowlisted` for `tool_call` | a guard from before it looked inside Hermes's Tool Search | `git pull && docker compose up -d --build` |
 | `tool_not_allowlisted` for `mcp__…` | MCP tools need an entry, or a pattern for their server | `"mcp__<server>__*"` in `tool_allowlist`, `docker compose up -d` |
