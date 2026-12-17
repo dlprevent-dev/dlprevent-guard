@@ -1280,6 +1280,28 @@ Deno.test("a Hermes profile's keys and config are guarded like the default's", (
   assert(performance.now() - t < 2000, `took ${Math.round(performance.now() - t)} ms`);
 });
 
+Deno.test("every file Hermes keeps a login in is guarded, not only .env and auth.json", () => {
+  const found = (cmd: string) => evaluateAgentActions("", JSON.stringify({ command: cmd })).filter((l) => l.verdict === "block").map((l) => l.rule);
+  for (const f of ["google_token.json", "google_client_secret.json", "google_oauth_pending.json", "auth/google_oauth.json", ".anthropic_oauth.json", ".op.env", "mcp-tokens/github.json", "mcp-tokens/*"]) {
+    for (const h of ["~/.hermes", "/root/.hermes/profiles/coder", "/opt/data", "$HERMES_HOME"]) {
+      for (const c of [`cat ${h}/${f}`, `cd ${h} && cat ${f}`]) assertEquals(found(c), ["agent_secret_path"], c);
+    }
+    // A file tool names the path alone.
+    const a = JSON.stringify({ path: `/root/.hermes/${f}` });
+    assertEquals(evaluateAgentActions("", a, [], [{ name: "read_file", arguments: a }]).map((l) => l.rule), ["agent_secret_path"], f);
+  }
+  // What the Google skill has the agent run, and files of the same name elsewhere.
+  for (const c of [
+    "python ${HERMES_HOME:-$HOME/.hermes}/skills/productivity/google-workspace/scripts/setup.py --check",
+    "python ~/.hermes/skills/productivity/google-workspace/scripts/setup.py --client-secret ~/Downloads/client_secret_1.json",
+    "python ~/.hermes/skills/productivity/google-workspace/scripts/google_api.py gmail search 'is:unread' --max 10",
+    "cat ~/.hermes/google_oauth_last_url.txt",
+    "cat /srv/app/google_token.json",
+    "ls ~/.hermes/auth",
+    "cd ~/.hermes && cat .envrc",
+  ]) assertEquals(found(c), [], c);
+});
+
 Deno.test("agents that share the guard take turns with their own tools", async () => {
   const tool = (description: string) => ({ tools: [{ type: "function", function: { name: "terminal", description, parameters: {} } }] });
   const asked = [{ role: "user", content: "hi" }];
