@@ -87,11 +87,15 @@ const PROFILE = String.raw`(?:profiles/[^/\s"']+/)?`;
  *  the variable that names it. */
 const HERMES_HOME = String.raw`(?:/opt/data|\$HERMES_HOME|\$\{HERMES_HOME\})`;
 
+/** Where Hermes keeps keys and logins, below its home: the files its own
+ *  `agent/file_safety.py` refuses to read out. */
+const HERMES_KEYS = String.raw`(?:\.env|\.op\.env|\.anthropic_oauth\.json|auth\.json|auth/google_oauth\.json|google_(?:token|client_secret|oauth_pending)\.json|mcp-tokens/)`;
+
 /** Files that hold keys or passwords on a Linux host — Hermes's own among them. */
 const SECRET_PATHS = new RegExp(
-  HOME + String.raw`/\.(?:ssh/(?![\w.-]+\.pub\b)|aws/credentials|kube/config|docker/config\.json|netrc|git-credentials|gnupg/|hermes/${PROFILE}(?:\.env|auth\.json)|config/(?:gh/hosts\.yml|hermes/|gcloud/)|azure/|npmrc|pypirc)` +
+  HOME + String.raw`/\.(?:ssh/(?![\w.-]+\.pub\b)|aws/credentials|kube/config|docker/config\.json|netrc|git-credentials|gnupg/|hermes/${PROFILE}${HERMES_KEYS}|config/(?:gh/hosts\.yml|hermes/|gcloud/)|azure/|npmrc|pypirc)` +
     String.raw`|/etc/(?:shadow|gshadow|sudoers\b|kubernetes/)|/var/lib/kubelet/|/proc/(?:self|\d+)/environ|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)` +
-    String.raw`|${HERMES_HOME}/${PROFILE}(?:\.env|auth\.json)` +
+    String.raw`|${HERMES_HOME}/${PROFILE}${HERMES_KEYS}` +
     // The same files named from inside home, after a `cd ~`.
     String.raw`|(?:^|[\s;&|(=])\.(?:ssh(?:/(?![\w.-]+\.pub\b)|(?=[\s;&|)]|$))|aws/credentials|netrc\b|git-credentials\b|docker/config\.json|kube/config)`,
   "im",
@@ -445,7 +449,7 @@ const RULES: Rule[] = [
     on: "command",
     layer: "tool_governance",
     verdict: "block",
-    re: afterCd(inHermes, /(?:^|[\s/"'=<])(?:\.env|auth\.json)\b/),
+    re: afterCd(inHermes, new RegExp(String.raw`(?:^|[\s/"'=<])${HERMES_KEYS}(?:\b|(?<=/))`)),
     reason: "Touches a credential file (SSH keys, cloud or agent credentials, /etc/shadow)",
   },
   {
